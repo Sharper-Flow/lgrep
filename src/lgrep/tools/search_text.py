@@ -57,8 +57,7 @@ class SearchProgress:
 def _source_files(root: Path) -> Iterator[Path]:
     """Yield the repository's searchable files, from a fresh list if one exists.
 
-    A walk is cached only when the caller consumes all of it, so a search
-    that stops at ``max_results`` keeps its early exit.
+    A walk is cached only when the caller consumes all of it.
     """
     from lgrep.discovery import FileDiscovery
 
@@ -134,7 +133,7 @@ def search_text(
     root = target.parent if named_file else target
 
     progress = progress if progress is not None else SearchProgress()
-    remaining = max_results
+    remaining = max(0, max_results)
     search_query = query if case_sensitive else query.lower()
 
     def stopped() -> str:
@@ -147,9 +146,6 @@ def search_text(
     reason = stopped()
     if reason:
         return progress.snapshot(truncated=True, reason=reason)
-
-    if remaining <= 0:
-        return progress.snapshot(truncated=False)
 
     for file_path in _search_files(root, named_file):
         reason = stopped()
@@ -168,6 +164,9 @@ def search_text(
         for line_num, line in enumerate(text.splitlines(), start=1):
             compare = line if case_sensitive else line.lower()
             if search_query in compare:
+                if len(matches) >= remaining:
+                    progress.record_file(matches)
+                    return progress.snapshot(truncated=True, reason="limit")
                 try:
                     rel_path = str(file_path.relative_to(root))
                 except ValueError:
@@ -179,11 +178,7 @@ def search_text(
                         "line": line.rstrip(),
                     }
                 )
-                if len(matches) >= remaining:
-                    break
         progress.record_file(matches)
         remaining -= len(matches)
-        if remaining == 0:
-            break
 
     return progress.snapshot(truncated=False)

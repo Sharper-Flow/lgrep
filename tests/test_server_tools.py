@@ -869,6 +869,27 @@ class TestSynonymReachesCanonicalArgument:
     """
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("limit", "count", "truncated"),
+        [(4, 3, False), (3, 3, False), (2, 2, True), (0, 0, True), (-1, 0, True)],
+    )
+    async def test_search_text_limit_coverage_in_structured_output(
+        self, tmp_path, offline_runtime_ctx, limit, count, truncated
+    ):
+        source = tmp_path / "hello.py"
+        source.write_text("greet one\ngreet two\ngreet three\n")
+        data = _structured_result(
+            await mcp.call_tool(
+                "search_text", {"query": "greet", "path": str(source), "limit": limit}
+            )
+        )
+        assert [row["line_number"] for row in data["results"]] == list(range(1, count + 1))
+        assert data["limit"] == limit
+        assert data["files_searched"] == 1
+        assert data["truncated"] is truncated
+        assert data["truncation_reason"] == ("limit" if truncated else "")
+
+    @pytest.mark.asyncio
     async def test_max_results_reaches_limit(self, tmp_path, offline_runtime_ctx):
         (tmp_path / "hello.py").write_text("def greet(): pass\n")
         data = _structured_result(

@@ -213,7 +213,7 @@ The server lists only the tools it can run in its configuration. A stdio server 
 | `get_file_outline(path, repo_root=None)` | Symbol outline for one file |
 | `get_repo_outline(path, max_files=500)` | Symbol outlines across a repo |
 | `search_symbols(query, path, limit=20, kind=None)` | Search symbols by name (case-insensitive substring) |
-| `search_text(query, path, limit=50, case_sensitive=false)` | Search literal text; return partial matches marked `truncated` on deadline |
+| `search_text(query, path, limit=50, case_sensitive=false)` | Search literal text; report incomplete coverage on limit or interruption |
 | `search_references(query, path, limit=20, usage_filter="production_first", kind=None)` | Bounded candidate usages; not compiler-exhaustive |
 | `get_symbols(symbol_ids, path)` | Metadata and source for one or more symbols; an unknown ID or stale range errors in its own entry |
 | `invalidate_cache(path)` | Drop one repo's symbol index (listed only with the destructive-MCP grant) |
@@ -288,6 +288,11 @@ Without the server-side `LGREP_ALLOW_DESTRUCTIVE_MCP` grant, the pruners return 
 `lgrep` supports two transports: `stdio` and `streamable-http`. stdio is the local default and suits one session. Use streamable HTTP only when you want one shared local daemon.
 
 Explicit symbol-index jobs require stdio, so a streamable-HTTP server does not list their tools. Both submission tools return a `job_id`, not final counters; call `get_symbol_index_job` before using their results. Two limits can stop a run: `max_files` caps the file count, and a separate cooperative job budget, 150 seconds by default, caps the time. Status reports coverage and its `truncation_reason`. Remote results also report `published`: incomplete refreshes preserve complete saved snapshots rather than mixing old and new entries. A truncated run does not cover the whole repository. See [job ownership, partial-index replacement, and recovery](docs/operations.md#explicit-symbol-index-jobs).
+
+Literal search reports `truncation_reason: "limit"` only when it finds a matching
+line beyond the returned limit. An exhausted scan with exactly that many matches
+is complete. A deadline or cancellation before proof of an omitted match reports
+the interruption instead; `files_searched` includes files examined for that proof.
 
 - The HTTP server binds `127.0.0.1` by default and has no built-in authentication.
 - lgrep sets no CORS headers. Do not connect browser-based clients directly to the streamable-HTTP endpoint.
