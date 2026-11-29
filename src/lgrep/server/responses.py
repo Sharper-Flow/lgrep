@@ -258,7 +258,7 @@ class SearchTextResult(_SearchTextResultRequired, total=False):
     structured-output layer never serializes an omitted optional string as
     ``null`` for clients that validate strictly.
     ``truncation_reason`` is empty for a complete scan, ``limit`` when a
-    matching line was omitted, or ``deadline`` or ``cancelled`` on interruption.
+    matching line was omitted, or ``deadline`` when the time budget ends first.
     ``files_searched`` counts files examined, excluding any file still being scanned.
     """
 
