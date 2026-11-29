@@ -213,7 +213,7 @@ The server lists only the tools it can run in its configuration. A stdio server 
 | `get_file_outline(path, repo_root=None)` | Symbol outline for one file |
 | `get_repo_outline(path, max_files=500)` | Symbol outlines across a repo |
 | `search_symbols(query, path, limit=20, kind=None)` | Search symbols by name (case-insensitive substring) |
-| `search_text(query, path, limit=50, case_sensitive=false)` | Search literal text; report incomplete coverage on limit or interruption |
+| `search_text(query, path, limit=50, case_sensitive=false)` | Search literal text; report incomplete coverage on limit or deadline |
 | `search_references(query, path, limit=20, usage_filter="production_first", kind=None)` | Bounded candidate usages; not compiler-exhaustive |
 | `get_symbols(symbol_ids, path)` | Metadata and source for one or more symbols; an unknown ID or stale range errors in its own entry |
 | `invalidate_cache(path)` | Drop one repo's symbol index (listed only with the destructive-MCP grant) |
