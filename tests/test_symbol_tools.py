@@ -1058,22 +1058,82 @@ class TestSearchSymbols:
 
 
 class TestSearchText:
-    def test_result_limit_returns_without_resuming_the_walk(self, tmp_path, monkeypatch):
+    def test_result_limit_stops_after_first_omitted_match(self, tmp_path, monkeypatch):
         from lgrep.discovery import FileDiscovery
         from lgrep.tools.search_text import search_text
 
         first = tmp_path / "first.py"
+        second = tmp_path / "second.py"
+        third = tmp_path / "third.py"
         first.write_text("needle first\n")
+        second.write_text("no match\n")
+        third.write_text("needle omitted\n")
 
         def files(_self):
             yield first
-            pytest.fail("search resumed walking after reaching the result limit")
+            yield second
+            yield third
+            pytest.fail("search resumed walking after finding an omitted match")
 
         monkeypatch.setattr(FileDiscovery, "find_files", files)
         result = search_text("needle", str(tmp_path), max_results=1)
         assert [row["line"] for row in result["results"]] == ["needle first"]
+        assert result["files_searched"] == 3
+        assert result["truncated"] is True
+        assert result["truncation_reason"] == "limit"
+
+    @pytest.mark.parametrize("stop", ["deadline", "cancelled"])
+    def test_interruption_at_cap_preserves_partial_snapshot(self, tmp_path, monkeypatch, stop):
+        import threading
+
+        from lgrep.discovery import FileDiscovery
+        from lgrep.tools import search_text as module
+
+        first = tmp_path / "first.py"
+        second = tmp_path / "second.py"
+        first.write_text("needle first\n")
+        second.write_text("needle second\n")
+        clock = [0.0]
+        event = threading.Event()
+        monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(module, "_file_lists", {})
+
+        def files(_self):
+            yield first
+            if stop == "deadline":
+                clock[0] = 10.0
+            else:
+                event.set()
+            yield second
+
+        monkeypatch.setattr(FileDiscovery, "find_files", files)
+        result = module.search_text(
+            "needle", str(tmp_path), max_results=1, deadline=5.0, cancel_event=event
+        )
+        assert [row["line"] for row in result["results"]] == ["needle first"]
         assert result["files_searched"] == 1
-        assert result["truncated"] is False
+        assert result["truncated"] is True
+        assert result["truncation_reason"] == stop
+        assert module._file_lists == {}
+
+    @pytest.mark.parametrize(("extra", "cached"), [(False, True), (True, False)])
+    def test_limit_lookahead_caches_only_exhausted_walk(self, tmp_path, monkeypatch, extra, cached):
+        from lgrep.discovery import FileDiscovery
+        from lgrep.tools import search_text as module
+
+        first = tmp_path / "first.py"
+        second = tmp_path / "second.py"
+        first.write_text("needle first\n")
+        second.write_text("needle second\n" if extra else "nothing\n")
+        monkeypatch.setattr(module, "_file_lists", {})
+        monkeypatch.setattr(FileDiscovery, "find_files", lambda self: iter((first, second)))
+
+        result = module.search_text("needle", str(tmp_path), max_results=1)
+
+        assert result["truncated"] is extra
+        assert result["truncation_reason"] == ("limit" if extra else "")
+        assert result["files_searched"] == 2
+        assert (tmp_path.resolve() in module._file_lists) is cached
 
     def test_deadline_returns_partial_results_without_caching_walk(self, tmp_path, monkeypatch):
         from lgrep.tools import search_text as module

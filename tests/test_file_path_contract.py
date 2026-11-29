@@ -99,6 +99,33 @@ def test_text_search_of_a_file_is_one_unit_when_the_limit_truncates(checkout):
 
     assert [row["line_number"] for row in result["results"]] == [1, 2]
     assert result["files_searched"] == 1
+    assert result["truncated"] is True
+    assert result["truncation_reason"] == "limit"
+
+
+@pytest.mark.parametrize(
+    ("limit", "lines", "truncated"),
+    [(4, 3, False), (3, 3, False), (2, 2, True), (0, 0, True), (-1, 0, True)],
+)
+def test_text_search_file_limit_coverage(checkout, limit, lines, truncated):
+    checkout.source.write_text("needle one\nneedle two\nneedle three\n")
+
+    result = search_text("needle", str(checkout.source), max_results=limit)
+
+    assert [row["line_number"] for row in result["results"]] == list(range(1, lines + 1))
+    assert result["total_matches"] == lines
+    assert result["files_searched"] == 1
+    assert result["truncated"] is truncated
+    assert result["truncation_reason"] == ("limit" if truncated else "")
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_text_search_nonpositive_limit_without_matches_is_complete(checkout, limit):
+    result = search_text("absent", str(checkout.source), max_results=limit)
+    assert result["results"] == []
+    assert result["files_searched"] == 1
+    assert result["truncated"] is False
+    assert result["truncation_reason"] == ""
 
 
 @pytest.mark.parametrize("stop", ["cancelled", "deadline"])

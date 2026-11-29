@@ -312,10 +312,12 @@ Literal text search across all source files.
 - `limit` (int): Maximum results (default: 50).
 - `case_sensitive` (bool): Case-sensitive matching (default: false).
 
-A deadline returns matches from files already examined, `truncated: true`, and
-`truncation_reason: "deadline"`. `files_searched` counts the files examined in
-every response; files not yet scanned may hold more matches. Cancelling an MCP
-request stops the worker cooperatively without returning a result.
+Search reports `truncated: true` and `truncation_reason: "limit"` only after
+finding a matching line beyond the returned limit. A scan exhausted exactly at
+the limit is complete. A deadline before that proof returns matches from files
+already examined with `truncation_reason: "deadline"`. `files_searched` includes
+files examined for the extra match; unscanned files may hold more matches.
+Cancelling an MCP request stops the worker cooperatively without returning a result.
 
 ### lgrep_search_references
 
