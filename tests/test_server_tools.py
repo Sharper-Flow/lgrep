@@ -860,14 +860,7 @@ class TestUnknownArgumentRefused:
         assert "index_symbols_folder" in str(excinfo.value)
 
 
-class TestSynonymReachesCanonicalArgument:
-    """Fixed synonyms rename to the canonical argument before validation.
-
-    Covers check:pytest/synonym-reaches-canonical-argument. A synonym applies
-    only when the tool declares the canonical name and the caller did not
-    send both spellings.
-    """
-
+class TestSearchTextLimitCoverage:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("limit", "count", "truncated"),
@@ -888,6 +881,15 @@ class TestSynonymReachesCanonicalArgument:
         assert data["files_searched"] == 1
         assert data["truncated"] is truncated
         assert data["truncation_reason"] == ("limit" if truncated else "")
+
+
+class TestSynonymReachesCanonicalArgument:
+    """Fixed synonyms rename to the canonical argument before validation.
+
+    Covers check:pytest/synonym-reaches-canonical-argument. A synonym applies
+    only when the tool declares the canonical name and the caller did not
+    send both spellings.
+    """
 
     @pytest.mark.asyncio
     async def test_max_results_reaches_limit(self, tmp_path, offline_runtime_ctx):
