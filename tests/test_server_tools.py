@@ -1029,8 +1029,12 @@ async def test_semantic_search_proceeds_with_literal_capacity_busy(tmp_path, mon
         project_path=tmp_path, discovery=SimpleNamespace(find_files=lambda: iter([source]))
     )
     state = ProjectState(db=db, indexer=indexer)
-    monkeypatch.setattr(tools_semantic, "_search_project_path", AsyncMock(return_value=str(tmp_path)))
-    monkeypatch.setattr(tools_semantic, "_ensure_search_project_state", AsyncMock(return_value=state))
+    monkeypatch.setattr(
+        tools_semantic, "_search_project_path", AsyncMock(return_value=str(tmp_path))
+    )
+    monkeypatch.setattr(
+        tools_semantic, "_ensure_search_project_state", AsyncMock(return_value=state)
+    )
     monkeypatch.setattr(tools_semantic, "_schedule_background_reindex", AsyncMock())
     ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=app))
     monkeypatch.setattr(mcp, "get_context", lambda: ctx)
