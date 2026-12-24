@@ -48,6 +48,9 @@ call_id_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 DEFAULT_WORKER_MAX_THREADS = 4
 DEFAULT_BUILD_MAX_THREADS = 1
 DEFAULT_SYMBOL_MAX_THREADS = 8
+# Automatic symbol builds and refreshes. Two, so one large checkout does not
+# hold back every other cold one.
+COLD_SYMBOL_MAX_THREADS = 2
 DEFAULT_HISTORY_LIMIT = 100
 DEFAULT_EXPLICIT_BUDGET_S = 150.0
 
@@ -55,6 +58,7 @@ QUERY_LANE = "query"
 LITERAL_LANE = "literal"
 BUILD_LANE = "build"
 SYMBOL_LANE = "symbol"
+COLD_LANE = "cold"
 
 
 class JobStatus(StrEnum):
@@ -137,7 +141,9 @@ class RuntimeSupervisor:
     build/maintenance kinds so they cannot occupy query threads. Literal scans
     have a separate lane sized by the query worker limit. Symbol
     calls have their own bounded lane (``lgrep-symbol`` threads), so they
-    neither wait behind semantic builds nor occupy query workers.
+    neither wait behind semantic builds nor occupy query workers. Automatic
+    symbol builds and refreshes run on the cold lane (``lgrep-cold`` threads),
+    so lookups on ready indexes never queue behind them.
 
     ``symbol_worker`` runs symbol operations. The daemon passes a
     ``SymbolWorkerProcess``, so symbol-lane threads only wait on the worker
@@ -169,6 +175,7 @@ class RuntimeSupervisor:
         self.max_workers = max_workers
         self.max_build_workers = max_build_workers
         self.max_symbol_workers = max_symbol_workers
+        self.max_cold_workers = COLD_SYMBOL_MAX_THREADS
         self.history_limit = history_limit
         self.symbol_worker = symbol_worker if symbol_worker is not None else InProcessSymbolWorker()
         self._executor = ThreadPoolExecutor(
@@ -185,6 +192,9 @@ class RuntimeSupervisor:
         )
         self._symbol_executor = ThreadPoolExecutor(
             max_workers=max_symbol_workers, thread_name_prefix="lgrep-symbol"
+        )
+        self._cold_executor = ThreadPoolExecutor(
+            max_workers=self.max_cold_workers, thread_name_prefix="lgrep-cold"
         )
         self._explicit_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="lgrep-explicit"
@@ -363,8 +373,8 @@ class RuntimeSupervisor:
                 ``CancelledError``, so the blocking thread can observe
                 the signal at the next safe point and unwind.
             lane: Executor lane: "query" (default), "literal" for text scans,
-                "build" for semantic builds/maintenance, or "symbol" for
-                symbol acquisition.
+                "build" for semantic builds/maintenance, "symbol" for symbol
+                lookups, or "cold" for symbol builds and refreshes.
             **kwargs: Keyword args forwarded to ``fn`` (not including
                 ``cancel_event`` or ``lane``).
         """
@@ -376,6 +386,8 @@ class RuntimeSupervisor:
             executor = self._build_executor
         elif lane == SYMBOL_LANE:
             executor = self._symbol_executor
+        elif lane == COLD_LANE:
+            executor = self._cold_executor
         else:
             raise ValueError(f"unknown lane: {lane!r}")
         job = self._create_job(kind=kind, caller=caller, project=project, lane=lane)
@@ -457,6 +469,7 @@ class RuntimeSupervisor:
         self._literal_executor.shutdown(wait=False, cancel_futures=cancel_futures)
         self._build_executor.shutdown(wait=False, cancel_futures=cancel_futures)
         self._symbol_executor.shutdown(wait=False, cancel_futures=cancel_futures)
+        self._cold_executor.shutdown(wait=False, cancel_futures=cancel_futures)
         self._explicit_executor.shutdown(wait=False, cancel_futures=cancel_futures)
         self._idle_trimmer.close()
         self.symbol_worker.shutdown()

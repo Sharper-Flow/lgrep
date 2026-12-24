@@ -10,11 +10,15 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import structlog
 
 from lgrep.parser.languages import get_language_spec
 from lgrep.storage.index_store import CodeIndex, IndexStore, normalize_repo_key
+
+if TYPE_CHECKING:
+    import threading
 
 log = structlog.get_logger()
 
@@ -67,15 +71,12 @@ def _index_is_behind(
     return any(not (root / rel_path).exists() for rel_path in set(index_files) - walked)
 
 
-def load_fresh_index(
+def check_index(
     repo_path: str, storage_dir: Path | str | None = None
 ) -> tuple[CodeIndex | None, bool]:
-    """Load once and return the checked snapshot plus whether a refresh ran.
+    """Load the published index and report whether it is behind the tree.
 
-    A refresh takes its own current snapshot under the writer lock and returns
-    its result directly. Oversized indexes need not be globally retained or
-    repeatedly deserialized within this query. A failed refresh serves the
-    original snapshot, matching the query's best-effort freshness contract.
+    Reads only: never builds, refreshes, or takes the writer lock.
     """
     store = IndexStore(storage_dir=storage_dir)
     repo_key = normalize_repo_key(repo_path)
@@ -99,12 +100,33 @@ def load_fresh_index(
     except OSError as e:
         log.warning("index_freshness_check_failed", repo=repo_key, error=str(e))
         return index, False
+    return index, behind
+
+
+def load_fresh_index(
+    repo_path: str,
+    storage_dir: Path | str | None = None,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> tuple[CodeIndex | None, bool]:
+    """Load once and return the checked snapshot plus whether a refresh ran.
+
+    A refresh takes its own current snapshot under the writer lock and returns
+    its result directly. Oversized indexes need not be globally retained or
+    repeatedly deserialized within this query. A failed refresh serves the
+    original snapshot, matching the query's best-effort freshness contract.
+    """
+    index, behind = check_index(repo_path, storage_dir=storage_dir)
     if not behind:
         return index, False
+    repo_key = normalize_repo_key(repo_path)
 
     from lgrep.tools.index_folder import _index_folder_with_snapshot
 
-    result, refreshed_index = _index_folder_with_snapshot(repo_path, storage_dir=storage_dir)
+    # No deadline: a stopped refresh would publish unvisited old rows as fresh.
+    result, refreshed_index = _index_folder_with_snapshot(
+        repo_path, storage_dir=storage_dir, cancel_event=cancel_event
+    )
     if "error" in result:
         log.warning("index_auto_refresh_failed", repo=repo_key, error=result["error"])
         return index, False

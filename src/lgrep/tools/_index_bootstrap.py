@@ -30,10 +30,14 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import structlog
 
 from lgrep.storage.index_store import IndexStore, _version_tuple, normalize_repo_key
+
+if TYPE_CHECKING:
+    import threading
 
 log = structlog.get_logger()
 
@@ -122,7 +126,13 @@ def _newest_sibling_index(store: IndexStore, common_dir: str, target: str) -> st
     return newest[0] if newest else None
 
 
-def ensure_symbol_index(repo_path: str, storage_dir: Path | str | None = None) -> bool:
+def ensure_symbol_index(
+    repo_path: str,
+    storage_dir: Path | str | None = None,
+    *,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+) -> bool:
     """Build an index for an unindexed local git checkout on first use.
 
     A query against a checkout root seeds from the newest indexed sibling
@@ -133,6 +143,9 @@ def ensure_symbol_index(repo_path: str, storage_dir: Path | str | None = None) -
     checkout. A rejected path returns False and the caller keeps the "not
     indexed" error; an exception during the build propagates and publishes
     nothing. Non-git folders and ``github:`` keys are out of scope.
+
+    At ``deadline`` (``time.monotonic()``) the build publishes the rows it
+    verified in this checkout as a truncated index.
     """
     if repo_path.startswith("github:"):
         return False
@@ -177,6 +190,8 @@ def ensure_symbol_index(repo_path: str, storage_dir: Path | str | None = None) -
             incremental=seeded,
             _lock_held=True,
             _seed_index=seed,
+            deadline=deadline,
+            cancel_event=cancel_event,
         )
         if "error" in result:
             log.warning(

@@ -32,6 +32,7 @@ import pickle
 import signal
 import sys
 import threading
+import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
@@ -51,10 +52,14 @@ log = structlog.get_logger(__name__)
 # Seconds a stopping worker gets to finish running calls before it is killed.
 SHUTDOWN_GRACE_S = 3.0
 
-# Worker threads. The daemon's symbol lane (8 threads), explicit lane (1), and
-# build-lane prune calls bound in-flight calls below this, so a request never
-# waits for a worker thread.
+# Worker threads. The daemon's symbol lane (8 threads), cold lane (2), explicit
+# lane (1), and build-lane prune calls bound in-flight calls below this, so a
+# request never waits for a worker thread.
 WORKER_THREADS = 16
+
+# Cooperative budget for one automatic first build, matching the explicit job
+# default. A build that reaches it publishes a truncated index.
+COLD_BUILD_BUDGET_S = 150.0
 
 # Plain operations: name -> (module, function). Modules load on first use.
 _QUERIES = {
@@ -78,9 +83,10 @@ class SymbolOperations:
     ``stop_event`` is set only at daemon shutdown; explicit builds stop at
     their next cooperative check when it is set. A build ``deadline`` is a
     ``time.monotonic()`` value from the daemon; that clock is system-wide on
-    Linux and macOS, so it means the same instant here. ``acquire`` keeps each
-    checked index snapshot until the daemon releases its token, so queries
-    sharing one refresh read that snapshot without loading the index again.
+    Linux and macOS, so it means the same instant here. ``probe`` and
+    ``acquire`` keep each checked index snapshot until the daemon releases its
+    token, so queries sharing one refresh read that snapshot without loading
+    the index again.
     """
 
     def __init__(self, stop_event: Any) -> None:
@@ -98,11 +104,38 @@ class SymbolOperations:
             raise ValueError(f"unknown symbol operation: {op!r}")
         return handler(*args, **kwargs)
 
-    def _op_acquire(self, repo_key: str) -> str:
-        """Check, refresh, or bootstrap one index; return its snapshot token."""
+    def _op_probe(self, repo_key: str) -> str | None:
+        """Return a token for a ready index, or None when it needs a build.
+
+        Never builds, refreshes, or takes the writer lock.
+        """
+        from lgrep.tools import _index_freshness
+
+        index, behind = _index_freshness.check_index(repo_key)
+        if index is None or behind:
+            return None
+        return self._keep((index, False))
+
+    def _op_acquire(self, repo_key: str) -> str | None:
+        """Check, refresh, or bootstrap one index; return its snapshot token.
+
+        Returns None, without waiting, when another writer holds the checkout.
+        """
+        from lgrep.storage.index_store import RepoLockBusy, refuse_lock_waits
         from lgrep.tools import search_symbols
 
-        snapshot = search_symbols.load_symbol_index(repo_key)
+        try:
+            with refuse_lock_waits():
+                snapshot = search_symbols.load_symbol_index(
+                    repo_key,
+                    deadline=time.monotonic() + COLD_BUILD_BUDGET_S,
+                    cancel_event=self._stop,
+                )
+        except RepoLockBusy:
+            return None
+        return self._keep(snapshot)
+
+    def _keep(self, snapshot: tuple[CodeIndex | None, bool]) -> str:
         # Unique across workers: a token from a lost worker must never name a
         # replacement worker's snapshot of another repository.
         token = f"snapshot-{uuid.uuid4().hex}"

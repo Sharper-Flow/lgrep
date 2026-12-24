@@ -24,6 +24,7 @@ import contextlib
 import hashlib
 import json
 import os
+import threading
 import time
 import uuid
 from collections import OrderedDict
@@ -275,6 +276,27 @@ def _meta_from_index_body(repo_path: str, data: dict) -> dict:
 
 _fcntl_unavailable_warned = False
 
+_lock_policy = threading.local()
+
+
+class RepoLockBusy(Exception):
+    """Another writer holds the checkout's lock, and this thread may not wait."""
+
+
+@contextlib.contextmanager
+def refuse_lock_waits():
+    """Make ``repo_lock`` in this thread raise ``RepoLockBusy`` instead of blocking.
+
+    Bounded admission slots use it: a slot held while waiting for another
+    writer would stall unrelated checkouts.
+    """
+    previous = getattr(_lock_policy, "refuse", False)
+    _lock_policy.refuse = True
+    try:
+        yield
+    finally:
+        _lock_policy.refuse = previous
+
 
 class IndexStore:
     """Persistent symbol index storage.
@@ -333,6 +355,28 @@ class IndexStore:
         key = _repo_key(repo_path)
         return self._dir / f"index_{key}.meta.json"
 
+    def _lock_path(self, normalized_repo: str) -> Path:
+        return self._dir / f".index_{_repo_key(normalized_repo)}.lock"
+
+    def writer_locked(self, repo_path: str) -> bool:
+        """Return whether a writer holds this key's lock now, without waiting.
+
+        A shared probe: it never conflicts with another probe, and it creates
+        no lock file for a key no writer ever locked.
+        """
+        try:
+            import fcntl
+        except ImportError:
+            return False
+        try:
+            with open(self._lock_path(normalize_repo_key(repo_path)), "rb") as handle:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+        return False
+
     @contextlib.contextmanager
     def repo_lock(self, repo_path: str):
         """Serialize read-modify-write sequences for one repo key.
@@ -361,6 +405,7 @@ class IndexStore:
           unguarded, matching the degraded-support stance in
           ``_chunk_store``.
         - Per-key granularity: unrelated repos never serialize.
+        - Under ``refuse_lock_waits``, a held lock raises ``RepoLockBusy``.
 
         Deliberately NOT held inside ``save()`` itself: the hazard is the
         caller's stale read, which a lock inside ``save()`` cannot reach,
@@ -368,8 +413,7 @@ class IndexStore:
         """
         global _fcntl_unavailable_warned
         normalized_repo = normalize_repo_key(repo_path)
-        key = _repo_key(normalized_repo)
-        lock_path = self._dir / f".index_{key}.lock"
+        lock_path = self._lock_path(normalized_repo)
 
         fcntl_mod = None
         try:
@@ -390,9 +434,15 @@ class IndexStore:
 
         self._dir.mkdir(parents=True, exist_ok=True)
         lock_fd = None
+        operation = fcntl_mod.LOCK_EX
+        if getattr(_lock_policy, "refuse", False):
+            operation |= fcntl_mod.LOCK_NB
         try:
             lock_fd = open(lock_path, "a+")  # noqa: SIM115 — closed in finally
-            fcntl_mod.flock(lock_fd.fileno(), fcntl_mod.LOCK_EX)
+            fcntl_mod.flock(lock_fd.fileno(), operation)
+        except BlockingIOError:
+            lock_fd.close()
+            raise RepoLockBusy(normalized_repo) from None
         except OSError:
             log.warning("flock_setup_failed", repo=normalized_repo)
             if lock_fd is not None:

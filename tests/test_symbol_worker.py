@@ -195,12 +195,27 @@ def test_shutdown_kills_worker_that_misses_grace_window(repo):
 
 def test_snapshot_tokens_never_repeat_across_workers(monkeypatch):
     """A lost worker's token must not name a replacement worker's snapshot."""
-    monkeypatch.setattr(search_symbols, "load_symbol_index", lambda repo: (repo, False))
+    monkeypatch.setattr(search_symbols, "load_symbol_index", lambda repo, **_: (repo, False))
     lost, replacement = SymbolOperations(threading.Event()), SymbolOperations(threading.Event())
     stale = lost.run("acquire", ("/repo/a",), {})
     assert replacement.run("acquire", ("/repo/b",), {}) != stale
     with pytest.raises(SymbolWorkerLost):
         replacement.run("search_symbols", (stale, "f", "/repo/a"), {})
+
+
+def test_cold_acquisition_never_waits_for_a_writer(tmp_path, monkeypatch):
+    """A writer that takes the lock after admission returns the slot, not a queue."""
+    monkeypatch.setattr(index_store, "DEFAULT_SYMBOLS_DIR", tmp_path / "symbols")
+    root = tmp_path / "checkout"
+    root.mkdir()
+    (root / "m.py").write_text("def f():\n    return 1\n")
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True, capture_output=True)
+    operations = SymbolOperations(threading.Event())
+    with index_store.IndexStore().repo_lock(str(root)):
+        busy = in_thread(operations.run, "acquire", (str(root),), {})
+        assert busy.result(timeout=10) is None
+    token = operations.run("acquire", (str(root),), {})
+    assert operations.run("search_symbols", (token, "f", str(root)), {})["total_matches"] == 1
 
 
 class NeedsArguments(Exception):

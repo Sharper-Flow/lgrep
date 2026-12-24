@@ -421,7 +421,15 @@ class TestSymbolToolResponses:
         assert result["error"].startswith("Operation timed out after")
 
     @pytest.mark.asyncio
-    async def test_search_references_uses_runtime_supervisor_when_context_available(self, tmp_path):
+    async def test_search_references_uses_runtime_supervisor_when_context_available(
+        self, tmp_path, monkeypatch
+    ):
+        from lgrep.storage import index_store
+        from lgrep.tools.index_folder import index_folder
+
+        monkeypatch.setattr(index_store, "DEFAULT_SYMBOLS_DIR", tmp_path / "symbols")
+        (tmp_path / "hello.py").write_text("def greet(): pass\n\ndef main(): greet()\n")
+        index_folder(str(tmp_path))
         fn = self._get_tool_fn("search_references")
         calls = []
 
@@ -440,7 +448,7 @@ class TestSymbolToolResponses:
 
         result = await fn(query="greet", path=str(tmp_path), ctx=ctx)
 
-        assert "error" in result  # repo not indexed is fine for this contract test
+        assert "error" not in result, result
         assert calls == [
             {
                 "kind": "search_references",
