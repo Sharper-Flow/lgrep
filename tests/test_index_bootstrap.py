@@ -12,6 +12,7 @@ Covers the approved objective:
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -215,6 +216,108 @@ class TestSeededFirstQuery:
 
 
 class TestUnseededFullIndex:
+    def test_explicit_writer_publication_wins_while_bootstrap_waits(
+        self, split_repo, tmp_path, monkeypatch
+    ):
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import contextmanager
+        from threading import Event
+
+        from lgrep.parser.extractor import SymbolExtractor
+        from lgrep.tools._index_bootstrap import ensure_symbol_index
+        from lgrep.tools.index_folder import index_folder
+
+        _, worktree = split_repo
+        store_dir = tmp_path / "store"
+        parsing, release, waiting = Event(), Event(), Event()
+        original_extract = SymbolExtractor.extract_full
+        original_lock = IndexStore.repo_lock
+        parses = []
+
+        def held_extract(self, file_path, *args, **kwargs):
+            parses.append(file_path)
+            if len(parses) == 1:
+                parsing.set()
+                assert release.wait(10)
+            return original_extract(self, file_path, *args, **kwargs)
+
+        @contextmanager
+        def observed_lock(self, repo_path):
+            if parsing.is_set():
+                waiting.set()
+            with original_lock(self, repo_path):
+                yield
+
+        monkeypatch.setattr(SymbolExtractor, "extract_full", held_extract)
+        monkeypatch.setattr(IndexStore, "repo_lock", observed_lock)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            writer = pool.submit(index_folder, str(worktree), store_dir)
+            try:
+                assert parsing.wait(10)
+                reader = pool.submit(ensure_symbol_index, str(worktree), store_dir)
+                assert waiting.wait(10)
+            finally:
+                release.set()
+            assert "error" not in writer.result(timeout=10)
+            assert reader.result(timeout=10)
+        assert len(parses) == 3
+        assert IndexStore(store_dir).load(str(worktree)).repo_path == str(worktree.resolve())
+
+    def test_concurrent_bootstraps_share_one_physical_build(
+        self, split_repo, tmp_path, monkeypatch
+    ):
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import contextmanager
+        from threading import Event, Lock
+
+        from lgrep.parser.extractor import SymbolExtractor
+        from lgrep.tools._index_bootstrap import ensure_symbol_index
+
+        _, worktree = split_repo
+        store_dir = tmp_path / "store"
+        first_parse = Event()
+        release = Event()
+        second_waiting = Event()
+        guard = Lock()
+        parses = []
+        attempts = 0
+        original_extract = SymbolExtractor.extract_full
+        original_lock = IndexStore.repo_lock
+
+        def held_extract(self, file_path, *args, **kwargs):
+            with guard:
+                parses.append(file_path)
+                first = len(parses) == 1
+            if first:
+                first_parse.set()
+                assert release.wait(10)
+            return original_extract(self, file_path, *args, **kwargs)
+
+        @contextmanager
+        def observed_lock(self, repo_path):
+            nonlocal attempts
+            with guard:
+                attempts += 1
+                if attempts == 2:
+                    second_waiting.set()
+            with original_lock(self, repo_path):
+                yield
+
+        monkeypatch.setattr(SymbolExtractor, "extract_full", held_extract)
+        monkeypatch.setattr(IndexStore, "repo_lock", observed_lock)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(ensure_symbol_index, str(worktree), store_dir)
+            try:
+                assert first_parse.wait(10)
+                second = pool.submit(ensure_symbol_index, str(worktree), store_dir)
+                assert second_waiting.wait(10)
+            finally:
+                release.set()
+            assert first.result(timeout=10)
+            assert second.result(timeout=10)
+        assert len(parses) == 3
+        assert len(set(parses)) == 3
+
     def test_first_query_without_indexed_sibling_runs_full_index(self, split_repo, tmp_path):
         from lgrep.tools.search_symbols import search_symbols
 
@@ -303,42 +406,99 @@ class TestNonGitContractPreserved:
         assert "Repository not indexed" in result["error"]
 
 
-class TestSeedFrom:
-    def test_seed_copy_lands_under_target_key_with_target_sidecar(self, tmp_path):
-        store_dir = tmp_path / "store"
-        store = IndexStore(storage_dir=store_dir)
-        store.save(
-            CodeIndex(
-                repo_path=str(tmp_path / "seedrepo"),
-                files={"a.py": "h1"},
-                symbols={
-                    "a.py:function:f": {
-                        "id": "a.py:function:f",
-                        "name": "f",
-                        "kind": "function",
-                        "file_path": "a.py",
-                        "start_byte": 0,
-                        "end_byte": 1,
-                    }
-                },
-            )
-        )
+class TestPrivateSeed:
+    def test_failed_seeded_refresh_publishes_nothing_then_recovers(
+        self, split_repo, tmp_path, monkeypatch
+    ):
+        from lgrep.parser.extractor import SymbolExtractor
+        from lgrep.tools._index_bootstrap import ensure_symbol_index
+        from lgrep.tools.index_folder import index_folder
 
-        target = str(tmp_path / "targetrepo")
-        assert store.seed_from(str(tmp_path / "seedrepo"), target) is True
+        trunk, worktree = split_repo
+        store = IndexStore(tmp_path / "store")
+        assert "error" not in index_folder(str(trunk), storage_dir=store._dir)
+        target = str(worktree.resolve())
+        original_extract = SymbolExtractor.extract_full
 
-        copied = store.load(target)
-        assert copied is not None
-        assert copied.files == {"a.py": "h1"}
-        # list_repos keys the copy by the TARGET path even before the
-        # caller's refresh rewrites the body.
-        assert target in store.list_repos()
+        def assert_target_unpublished():
+            assert store.load(target) is None
+            assert not store._index_path(target).exists()
+            assert not store._meta_path(target).exists()
 
-    def test_seed_from_missing_source_returns_false(self, tmp_path):
-        store = IndexStore(storage_dir=tmp_path / "store")
+        def fail_during_refresh(self, *args, **kwargs):
+            assert_target_unpublished()
+            raise OSError("seed refresh failed")
 
-        assert store.seed_from(str(tmp_path / "never"), str(tmp_path / "target")) is False
-        assert store.load(str(tmp_path / "target")) is None
+        monkeypatch.setattr(SymbolExtractor, "extract_full", fail_during_refresh)
+        with pytest.raises(OSError, match="seed refresh failed"):
+            ensure_symbol_index(target, store._dir)
+        assert_target_unpublished()
+
+        parsed = set()
+
+        def record_parse(self, file_path, *args, **kwargs):
+            parsed.add(file_path.name)
+            return original_extract(self, file_path, *args, **kwargs)
+
+        monkeypatch.setattr(SymbolExtractor, "extract_full", record_parse)
+        assert ensure_symbol_index(target, store._dir)
+        # usage.py is identical in the sibling, so only a seeded build skips it.
+        assert parsed == {"shared.py", "worktree_only.py"}
+        recovered = store.load(target)
+        assert recovered is not None and recovered.repo_path == target
+        assert "src/worktree_only.py" in recovered.files
+        assert "src/trunk_only.py" not in recovered.files
+
+    def test_leftover_sibling_copy_is_refused_and_rebuilt(self, split_repo, tmp_path):
+        from lgrep.tools._index_bootstrap import ensure_symbol_index
+        from lgrep.tools.index_folder import index_folder
+
+        trunk, worktree = split_repo
+        store = IndexStore(tmp_path / "store")
+        assert "error" not in index_folder(str(trunk), storage_dir=store._dir)
+        target = str(worktree.resolve())
+        # An interrupted copy-then-refresh seed leaves the sibling's body
+        # under this checkout's key, with a sidecar naming this checkout.
+        store._index_path(target).write_bytes(store._index_path(str(trunk.resolve())).read_bytes())
+        store._meta_path(target).write_text(json.dumps({"repo_path": target}))
+
+        assert store.load(target) is None
+        assert ensure_symbol_index(target, store._dir)
+
+        rebuilt = store.load(target)
+        assert rebuilt is not None and rebuilt.repo_path == target
+        assert "src/worktree_only.py" in rebuilt.files
+        assert "src/trunk_only.py" not in rebuilt.files
+
+    def test_truncated_seed_publishes_only_rows_verified_in_this_checkout(self, tmp_path):
+        from lgrep.tools._index_bootstrap import ensure_symbol_index
+        from lgrep.tools.index_folder import index_folder
+
+        trunk = tmp_path / "trunk"
+        trunk.mkdir()
+        for i in range(501):
+            (trunk / f"mod_{i:03d}.py").write_text(f"def sibling_{i:03d}():\n    pass\n")
+        (trunk / "same.py").write_text("def unchanged():\n    pass\n")
+        _git("init", cwd=trunk)
+        _commit_all(trunk, "init")
+        worktree = tmp_path / "linked"
+        _git("worktree", "add", "-b", "linked", str(worktree), cwd=trunk)
+        store = IndexStore(tmp_path / "store")
+        # Two runs cover the 502 files under the 500-file budget.
+        index_folder(str(trunk), storage_dir=store._dir)
+        index_folder(str(trunk), storage_dir=store._dir)
+        assert len(store.load(str(trunk)).files) == 502
+        for i in range(501):
+            (worktree / f"mod_{i:03d}.py").write_text(f"def local_{i:03d}():\n    pass\n")
+
+        assert ensure_symbol_index(str(worktree), store._dir)
+
+        index = store.load(str(worktree))
+        assert index.walk_truncated is True
+        assert len(index.files) == 501
+        names = {symbol["name"] for symbol in index.symbols.values()}
+        assert "unchanged" in names
+        assert not {name for name in names if name.startswith("sibling_")}
 
 
 class TestSeedScopeRestrictedToCheckoutRoots:
@@ -357,7 +517,8 @@ class TestSeedScopeRestrictedToCheckoutRoots:
         assert _is_checkout_root(worktree) is True
         assert _is_checkout_root(trunk / "src") is False
 
-    def test_subdirectory_index_is_not_a_seed_candidate(self, split_repo, tmp_path, monkeypatch):
+    def test_subdirectory_index_is_not_a_seed_candidate(self, split_repo, tmp_path):
+        from lgrep.tools._index_bootstrap import _newest_sibling_index, git_common_dir
         from lgrep.tools.index_folder import index_folder
         from lgrep.tools.search_symbols import search_symbols
 
@@ -367,19 +528,12 @@ class TestSeedScopeRestrictedToCheckoutRoots:
         # The only indexed sibling is a subdirectory of the trunk checkout.
         assert "error" not in index_folder(str(trunk / "src"), storage_dir=store_dir)
 
-        seed_calls: list[str] = []
-
-        def spy_seed(self, seed_repo_path, target_repo_path):
-            seed_calls.append(seed_repo_path)
-            return False
-
-        monkeypatch.setattr(IndexStore, "seed_from", spy_seed)
+        assert _newest_sibling_index(IndexStore(store_dir), git_common_dir(worktree)) is None
 
         found = search_symbols("worktree_only_symbol", str(worktree), storage_dir=store_dir)
 
         assert "error" not in found
         assert found["total_matches"] == 1
-        assert seed_calls == []
         # The full-index fallback still answers from the worktree's files.
         store = IndexStore(storage_dir=store_dir)
         index = store.load(str(worktree.resolve()))
