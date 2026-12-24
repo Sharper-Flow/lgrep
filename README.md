@@ -37,8 +37,9 @@ flowchart LR
     subgraph daemon["lgrep server process"]
         server["Tool layer<br/>typed arguments and responses"] --> supervisor["Runtime supervisor"]
         supervisor --> qlane["Query lane"]
+        supervisor --> llane["Literal lane<br/>text scans"]
         supervisor --> blane["Build lane"]
-        supervisor --> slane["Symbol lane"]
+        supervisor --> slane["Symbol lanes<br/>symbol, cold, explicit"]
         qlane --> semantic["Semantic engine"]
         blane --> indexer["Indexer + file watcher"]
         indexer --> semantic
@@ -58,7 +59,16 @@ flowchart LR
 
 **Symbol engine.** tree-sitter parses each file into symbols, their hierarchy, and identifier occurrences. lgrep stores the result as a compact JSON index per repository. That index serves symbol search, file and repository outlines, source retrieval, and candidate references, with no network call.
 
-**Runtime.** Blocking work never runs on the event loop. A supervisor sends each job to one of three bounded lanes: queries, builds, or symbol work. When a tool call hits its server-side timeout, the supervisor sets the job's cancellation event. Indexing checks that event between steps and also stops at a wall-clock budget, so abandoned work ends and frees its thread. Symbol work runs in a separate spawned process, so its CPU-bound Python never holds the server's global interpreter lock (GIL).
+**Runtime.** Blocking work never runs on the event loop. A supervisor sends each job to a lane, which is a thread pool of fixed size:
+
+- **query:** meaning search and related project work
+- **literal:** plain-text scans, so they cannot fill the query lane
+- **build:** semantic index builds and refreshes, and orphaned-cache pruning
+- **symbol:** lookups on ready symbol indexes, outlines, and symbol-index pruning
+- **cold:** automatic symbol-index builds and refreshes
+- **explicit:** symbol-index jobs that a caller submits (stdio only)
+
+When a tool call hits its server-side timeout, the supervisor signals a text scan or a first-search semantic indexing window to stop. Each semantic indexing window also stops at a wall-clock budget. A shared symbol-index build keeps running for later calls, and an automatic build has no time limit. Symbol work runs in a separate spawned process, so its CPU-bound Python never holds the server's global interpreter lock (GIL).
 
 **Cache sharing and cleanup.** Git worktrees of one repository can share one semantic cache. Each worktree then stores only the files that differ from the main checkout. Garbage-collection commands remove orphaned caches, stale symbol indexes, and old LanceDB table versions. MCP tools delete nothing unless the server operator grants it.
 
@@ -188,7 +198,7 @@ Symbol IDs are deterministic `file_path:kind:name` strings, for example `src/aut
 
 The server registers the names below, and MCP clients receive them unchanged. OpenCode displays each one with the server key as a prefix: with an MCP entry named `lgrep`, `search_semantic` appears as `lgrep_search_semantic`. Only `lgrep_diagnostics` has the prefix in its registered name. Response shapes and argument rules are in [docs/operations.md](docs/operations.md#mcp-response-format).
 
-The server lists only the tools it can run in its configuration. A stdio server lists 17 tools. A server started with `--transport streamable-http` lists 14, because the three explicit symbol-index job tools need a stdio process. The two cache-invalidation tools appear only when the server starts with `LGREP_ALLOW_DESTRUCTIVE_MCP`. Symbol queries index a missing local checkout on first use, so most agents never need the job tools.
+The server lists only the tools it can run in its configuration. A stdio server lists 17 tools. A server started with `--transport streamable-http` lists 14, because the three explicit symbol-index job tools need a stdio process. The two cache-invalidation tools appear only when the server starts with `LGREP_ALLOW_DESTRUCTIVE_MCP`. Symbol queries index a missing local git checkout on first use, so most agents never need the job tools. That first index parses at most 500 files; see [partial automatic indexes](docs/operations.md#partial-automatic-indexes).
 
 <details>
 <summary><strong>MCP tools</strong> (19 at most)</summary>
@@ -280,8 +290,8 @@ Without the server-side `LGREP_ALLOW_DESTRUCTIVE_MCP` grant, the pruners return 
 | `LGREP_AUTO_REFRESH` | `1` | `0` opts out of the symbol-index freshness gate that refreshes a stale index before `search_symbols` answers |
 | `LGREP_GITHUB_TOKEN` | unset | Token for `index_symbols_repo` when the call passes none |
 | `GITHUB_TOKEN` | unset | Fallback when `LGREP_GITHUB_TOKEN` is unset; an explicit argument wins over both |
-| `LGREP_WORKER_MAX_THREADS` | `4` | Query-lane worker threads for supervised blocking jobs |
-| `LGREP_BUILD_MAX_THREADS` | `1` | Shared build-lane threads: semantic index windows, re-indexes, prune sweeps; explicit symbol jobs have a separate one-worker lane |
+| `LGREP_WORKER_MAX_THREADS` | `4` | Threads for the query lane, and the same number again for the literal (text-scan) lane |
+| `LGREP_BUILD_MAX_THREADS` | `1` | Threads for the build lane: semantic index windows, re-indexes, and orphaned-cache pruning. Symbol lanes have fixed sizes |
 | `LGREP_PRUNE_MIN_AGE_S` | `3600` | Grace window (seconds) before pruning; `0` disables grace |
 | `LGREP_WORKTREE_DEDUP` | unset | Any non-empty value makes git worktrees of one repo share one semantic cache |
 | `LGREP_ALLOW_DESTRUCTIVE_MCP` | unset | `true`/`1`/`yes` lists the invalidate tools and lets MCP prune/invalidate tools delete; keep unset on any shared server |
@@ -304,6 +314,8 @@ Explicit symbol-index jobs require stdio, so a streamable-HTTP server does not l
 - **`VOYAGE_API_KEY` not set** — set it in the MCP server environment; the symbol engine still works without it.
 - **Slow first semantic index** — the first run embeds the whole project; later runs skip unchanged files by content hash.
 - **`Repository not indexed`** — for a local git checkout, symbol tools build the index on the first query. A query on a subdirectory needs an explicit `index_symbols_folder`. Details in [operations](docs/operations.md#freshness-and-index-budgets).
+- **`indexing_in_progress` from a symbol tool** — the index is not ready, or a symbol lane is busy. Query again. See [MCP symbol lookups](docs/operations.md#mcp-symbol-lookups).
+- **Symbol results miss or misreport files in a large checkout** — an automatic build or refresh parses at most 500 files, and lookup responses do not say so. See [partial automatic indexes](docs/operations.md#partial-automatic-indexes).
 - **Stale semantic results** — a search answers from the current index, sets `is_stale: true` when that index has drifted, and refreshes it in the background. Run `index_semantic` to force a fresh index before a query. See [operations](docs/operations.md#freshness-and-index-budgets).
 - **Diagnosing high CPU or memory on a shared daemon** — call `lgrep_diagnostics` for PID, worker limit, active jobs, and process memory; see [shared-daemon tuning](docs/operations.md#shared-daemon-tuning-vision--opencode).
 - **A tool is missing from the list** — `get_symbol` and the `watch_*_semantic` tools were removed in `4.0.0`; use `get_symbols` and `LGREP_AUTO_WATCH`. The invalidate tools need `LGREP_ALLOW_DESTRUCTIVE_MCP`, and the symbol-index job tools need stdio. See [Tool profile](docs/operations.md#tool-profile).

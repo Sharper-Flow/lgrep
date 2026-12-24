@@ -325,16 +325,26 @@ invalidate_worktree_cache(paths: ["/path/to/worktree"])
   every other value keeps it on.
 - **`Repository not indexed` from symbol tools:** local git checkouts build
   their own index on the first symbol query (`search_symbols`,
-  `get_symbols`, `search_references`). Seeding is root-to-root: when the
-  queried path is a checkout root and a linked worktree of the same
-  repository already has an index, the new index is seeded from it and an
-  incremental refresh re-parses only files whose content hash differs, so the
-  answer always comes from the queried checkout's own files. Queries against a
-  subdirectory of a checkout still report `Repository not indexed` — index
-  `index_symbols_folder(path=...)` explicitly in that case. Indexes for
-  checkouts that no longer exist on disk are deleted when a new index is
-  created. Run `index_symbols_folder(path=...)` explicitly for non-git
-  folders, to raise `max_files`, or to force a rebuild.
+  `get_symbols`, `search_references`).
+  - A subdirectory of a checkout, a non-git folder, and a `github:` key never
+    build on a query. Index a local path with
+    `index_symbols_folder(path=...)` and a GitHub repository with
+    `index_symbols_repo`.
+  - Seeding is root-to-root. When the queried path is a checkout root and
+    another checkout root of the same repository has an index, lgrep seeds
+    from the newest one in memory. It re-parses only files whose content hash
+    differs, so the answer comes from the queried checkout's own files.
+    Nothing is stored under the new checkout's name until its own build
+    finishes.
+  - If that newest index has an extraction `version` older than 2.3, lgrep
+    does not seed from it and runs a full build.
+  - An automatic first build has no time limit. It parses at most 500 files
+    and stops at daemon shutdown. See
+    [Partial automatic indexes](#partial-automatic-indexes).
+  - lgrep deletes indexes of checkouts that no longer exist on disk when it
+    creates a new index.
+  - Run `index_symbols_folder(path=...)` for non-git folders, to raise
+    `max_files`, or to force a rebuild with `incremental=false`.
 - Symbol indexing limits changed/new file parses per call with `max_files`.
   Unchanged files are checked but do not consume that parse budget, so a
   refresh can reach edited files after an unchanged prefix. Source retrieval
@@ -343,33 +353,99 @@ invalidate_worktree_cache(paths: ["/path/to/worktree"])
   instead of another symbol's body; re-index before retrying. Batch retrieval
   shares one snapshot per file and reports mismatches per symbol.
 - Symbol search holds its checked index for that query rather than reloading
-  it after each step. An unchanged search loads the body once; a refresh loads
-  again under the writer lock and returns its resulting snapshot directly.
-  This also applies to indexes too large for the global retention budget.
-  An unchanged-content refresh advances only the index file's check timestamp,
+  it after each step.
+  - An unchanged search loads the index body once.
+  - A behind index is loaded and checked, then loaded and checked again on the
+    cold lane. The refresh loads it again under the writer lock and returns its
+    resulting snapshot directly. An index too large for the retention cache is
+    therefore read from disk each time.
+  - A concurrently removed index does not prevent serving the already-loaded
+    snapshot.
+- An unchanged-content refresh advances only the index file's check timestamp,
   without rewriting symbols or occurrences. It stamps two seconds before walk
   start. This covers coarse kernel timestamp lag or whole-second quantization,
   not FAT's two-second filesystem granularity combined with clock lag. lgrep
   makes no FAT timing guarantee. Recent files may cause another no-op refresh
-  within that margin. A concurrently removed index does not prevent serving
-  the already-loaded snapshot. New worktree seeds still publish their own
-  checkout identity. Refreshes that publish a changed body retain their
+  within that margin. New worktree seeds still publish their own checkout
+  identity. Refreshes that publish a changed body retain their
   publication-time stamp.
-- MCP symbol searches share one supervised index check/refresh per repository.
-  It uses a separate `symbol` lane with eight threads, independent of query and
-  semantic-build workers, and appears as a `symbol_index` job in
-  `lgrep_diagnostics`. The check, refresh, and search run in the symbol
-  worker process (see Shared-daemon tuning). A query waits at most five seconds, or half
-  `LGREP_TOOL_TIMEOUT_S` if smaller, for that snapshot. If the check, queued
-  job, bootstrap, or refresh takes longer, the query returns
-  `code="indexing_in_progress"`, `retryable=true`, and no symbol results.
-  The job continues; another query joins it rather than starting another
-  writer. Query cancellation does not cancel that shared job. Completed
-  snapshots are not retained as another cache. A full symbol lane can also
-  produce this response for an unchanged repository, without taking workers
-  from text/semantic queries or semantic builds. Python/CLI symbol
-  searches still acquire their snapshot synchronously. No automatic retry is
-  performed; check diagnostics and query after the job finishes.
+
+### MCP symbol lookups
+
+`search_symbols`, `search_references`, and `get_symbols` share one index task
+per checkout, so simultaneous first lookups cause one build. Cancelling a
+lookup does not cancel the build. Index checks, builds, and lookups run in the
+symbol worker process. Completed snapshots are not retained as another cache.
+Python and CLI symbol calls acquire the index synchronously.
+
+| Tool | Missing index | Index behind the files |
+|---|---|---|
+| `search_symbols` | waits for the build | waits for a refresh |
+| `search_references`, `get_symbols` | waits for the build | reads it as is and triggers no refresh |
+
+`search_references` reports changed files with `is_stale` and
+`stale_file_count`. `get_symbols` returns a per-entry error for a source range
+that no longer matches.
+
+**Waiting and retrying**
+
+- A lookup waits for an index until 80% of `LGREP_TOOL_TIMEOUT_S` has passed
+  since the call began (20 s by default). It then returns
+  `code="indexing_in_progress"`, `retryable=true`, and no results. The build
+  continues. lgrep does not retry; query again.
+- A full symbol lane can produce the same code for a ready index.
+  `search_symbols` needs that lane to check the index. `search_references` and
+  `get_symbols` return the code when their lookup never started.
+- A path that never builds on a query can also get the code while the symbol
+  or cold lane is busy. A call that reaches a free thread returns
+  `Repository not indexed`.
+- A lookup that has started on a present index keeps the full tool timeout.
+  After a build or refresh finishes, the final lookup can still reach that
+  timeout if the symbol lane is full.
+
+**Diagnosing**
+
+- Index checks, builds, and refreshes appear as `symbol_index` jobs in
+  `lgrep_diagnostics`.
+- An index that needs a build or refresh can be held by another writer, such
+  as an explicit job or `lgrep index-symbols`. The index task then waits up to
+  150 s without occupying a lane, and checks again. `lgrep_diagnostics` lists
+  no `symbol_index` job during that wait.
+- Each `indexing_in_progress` response logs one `symbol_index_retry` event with
+  the tool, call ID, project, and wait time. It never logs the query.
+
+### Partial automatic indexes
+
+**Known gap:** an automatic build or refresh parses at most 500 new or changed
+files, and no lookup response says that files were left out.
+
+- **First build:** when a checkout has more than 500 source files, the first
+  index is partial. Symbols in the remaining files look as if they do not
+  exist. Later searches do not add those files until a source file changes or
+  an indexed file is deleted. Only `search_symbols` starts that refresh.
+- **Large change:** when more than 500 files change at once, the refresh leaves
+  the rest with their old symbols. A search can return a deleted symbol and
+  miss its replacement until another source file changes and the next refresh
+  reaches them.
+
+In both cases, index the checkout explicitly, with `max_files` above its number
+of source files. On a stdio server:
+
+```text
+index_symbols_folder(path="/path/to/project", max_files=5000)
+```
+
+Read `get_symbol_index_job` and confirm `walk_truncated=false`.
+
+An HTTP server does not list that tool. Run the CLI on the server host, as the
+user that runs the server:
+
+```bash
+lgrep index-symbols /path/to/project --max-files 5000
+```
+
+Confirm `"walk_truncated": false` in the output. Pass the number as a separate
+argument; the CLI rejects `--max-files=5000`.
 
 ## Explicit symbol-index jobs
 
@@ -383,15 +459,16 @@ Only a recorded `stdio` startup transport admits these three tools. HTTP has no
 process-lifetime job context, so a server started with
 `--transport streamable-http` does not list them. In-process callers without a
 stdio context still get `symbol_index_jobs_unavailable`, retryable=false, without
-a job ID or work. This does not change HTTP lifespan behavior or the
-query-triggered symbol refresh lane.
+a job ID or work. Automatic symbol-index builds and refreshes do not need these
+tools, so they work over HTTP.
 
-Each daemon admits one nonterminal explicit job on a dedicated one-worker lane,
-independent of query, symbol-refresh, and shared semantic-build workers. An identical
-nonterminal submission returns its ID with `duplicate=true`. A different request
-returns `symbol_index_busy`, retryable=true, and queues no additional job. Local
-writers still share the per-repository storage lock; query-triggered refreshes
-have no new busy policy. Disconnecting the submitting client does not stop a job.
+Each daemon admits one nonterminal explicit job on a dedicated one-thread lane,
+independent of the other lanes. An identical nonterminal submission returns its
+ID with `duplicate=true`. A different request returns `symbol_index_busy`,
+retryable=true, and queues no additional job. Local writers share the
+per-repository storage lock. An automatic build or refresh waits for that lock
+as described under [MCP symbol lookups](#mcp-symbol-lookups). Disconnecting the
+submitting client does not stop a job.
 
 `max_files` is the file cap (changed/new parses for incremental folder jobs).
 `LGREP_EXPLICIT_INDEX_BUDGET_S` separately defaults to 150 seconds, independent of
@@ -471,6 +548,20 @@ lgrep:
     LGREP_WORKER_MAX_THREADS: "4"
 ```
 
+The server runs blocking work in these lanes:
+
+| Lane | Threads | Work |
+|---|---|---|
+| `query` | `LGREP_WORKER_MAX_THREADS`, default 4 | Meaning search, project setup and staleness checks, file-watcher updates |
+| `literal` | Same size as `query`, separate pool | `search_text` scans |
+| `build` | `LGREP_BUILD_MAX_THREADS`, default 1 | Semantic index windows, re-indexes, orphaned-cache pruning |
+| `symbol` | 8 | Index checks and lookups on ready indexes, outlines, symbol pruning |
+| `cold` | 2, not configurable | Automatic symbol-index builds and refreshes |
+| `explicit` | 1, stdio only | `index_symbols_folder` and `index_symbols_repo` jobs |
+
+Long outline requests and a slow `prune_symbols` occupy `symbol` threads, which
+leaves fewer for lookups.
+
 - `LGREP_WORKTREE_DEDUP=1` avoids duplicate semantic caches for git worktrees.
 - `LGREP_WARM_PATHS` should name only repos agents actively search.
 - `LGREP_AUTO_WARM_DISK=false` prevents surprise startup work from old cache
@@ -479,10 +570,11 @@ lgrep:
   a structured lgrep response before a transport deadline. Literal search uses
   80% of the tool timeout for scanning and returns partial results marked
   `truncated` at that deadline.
-- Keep `LGREP_WORKER_MAX_THREADS` small for shared daemons so concurrent
-  agents cannot create unbounded blocking work.
-- Leave `LGREP_BUILD_MAX_THREADS` at `1` on shared daemons: builds are
-  background work and a single lane keeps them behind queries.
+- Keep `LGREP_WORKER_MAX_THREADS` small for shared daemons. It sizes the
+  `query` lane and the `literal` lane separately, so the two together can use
+  twice that many threads.
+- Leave `LGREP_BUILD_MAX_THREADS` at `1` on shared daemons. Semantic builds are
+  background work, and one thread runs them one at a time, apart from queries.
 - Use `lgrep_diagnostics` when investigating high CPU/thread count. It reports
   PID, uptime, loaded projects, worker limit, active jobs, recent
   abandoned/finished jobs, and full local project paths without exposing API
