@@ -449,7 +449,8 @@ class TestPrivateSeed:
         assert "src/worktree_only.py" in recovered.files
         assert "src/trunk_only.py" not in recovered.files
 
-    def test_leftover_sibling_copy_is_refused_and_rebuilt(self, split_repo, tmp_path):
+    def test_leftover_sibling_copy_is_refused_and_rebuilt(self, split_repo, tmp_path, monkeypatch):
+        from lgrep.parser.extractor import SymbolExtractor
         from lgrep.tools._index_bootstrap import ensure_symbol_index
         from lgrep.tools.index_folder import index_folder
 
@@ -463,7 +464,17 @@ class TestPrivateSeed:
         store._meta_path(target).write_text(json.dumps({"repo_path": target}))
 
         assert store.load(target) is None
+        parsed = set()
+        original_extract = SymbolExtractor.extract_full
+
+        def record_parse(self, file_path, *args, **kwargs):
+            parsed.add(file_path.name)
+            return original_extract(self, file_path, *args, **kwargs)
+
+        monkeypatch.setattr(SymbolExtractor, "extract_full", record_parse)
         assert ensure_symbol_index(target, store._dir)
+        # The leftover is newer than the sibling's index but is not the seed.
+        assert parsed == {"shared.py", "worktree_only.py"}
 
         rebuilt = store.load(target)
         assert rebuilt is not None and rebuilt.repo_path == target
@@ -478,7 +489,10 @@ class TestPrivateSeed:
         trunk.mkdir()
         for i in range(501):
             (trunk / f"mod_{i:03d}.py").write_text(f"def sibling_{i:03d}():\n    pass\n")
-        (trunk / "same.py").write_text("def unchanged():\n    pass\n")
+        # The walk yields a directory's files before its subdirectories, so
+        # this file always comes after the budget is spent.
+        (trunk / "pkg").mkdir()
+        (trunk / "pkg" / "same.py").write_text("def unchanged():\n    pass\n")
         _git("init", cwd=trunk)
         _commit_all(trunk, "init")
         worktree = tmp_path / "linked"
@@ -499,6 +513,33 @@ class TestPrivateSeed:
         names = {symbol["name"] for symbol in index.symbols.values()}
         assert "unchanged" in names
         assert not {name for name in names if name.startswith("sibling_")}
+
+    def test_older_format_seed_publishes_no_file_without_its_occurrences(self, tmp_path):
+        from lgrep.tools._index_bootstrap import ensure_symbol_index
+        from lgrep.tools.index_folder import index_folder
+
+        trunk = tmp_path / "trunk"
+        trunk.mkdir()
+        for i in range(501):
+            (trunk / f"mod_{i:03d}.py").write_text(f"def caller_{i:03d}():\n    return helper()\n")
+        _git("init", cwd=trunk)
+        _commit_all(trunk, "init")
+        worktree = tmp_path / "linked"
+        _git("worktree", "add", "-b", "linked", str(worktree), cwd=trunk)
+        store = IndexStore(tmp_path / "store")
+        # Two runs cover the 501 files under the 500-file budget.
+        index_folder(str(trunk), storage_dir=store._dir)
+        index_folder(str(trunk), storage_dir=store._dir)
+        current = store.load(str(trunk))
+        assert len(current.files) == 501
+        # Version 2.0 bodies predate occurrence rows.
+        store.save(CodeIndex(current.repo_path, current.files, current.symbols, version="2.0"))
+
+        assert ensure_symbol_index(str(worktree), store._dir)
+
+        index = store.load(str(worktree))
+        assert index.walk_truncated is True
+        assert {row["file_path"] for row in index.occurrences["helper"]} == set(index.files)
 
 
 class TestSeedScopeRestrictedToCheckoutRoots:
@@ -528,7 +569,9 @@ class TestSeedScopeRestrictedToCheckoutRoots:
         # The only indexed sibling is a subdirectory of the trunk checkout.
         assert "error" not in index_folder(str(trunk / "src"), storage_dir=store_dir)
 
-        assert _newest_sibling_index(IndexStore(store_dir), git_common_dir(worktree)) is None
+        store = IndexStore(store_dir)
+        target = str(worktree.resolve())
+        assert _newest_sibling_index(store, git_common_dir(worktree), target) is None
 
         found = search_symbols("worktree_only_symbol", str(worktree), storage_dir=store_dir)
 
