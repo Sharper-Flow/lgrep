@@ -334,7 +334,7 @@ class TestSymbolToolResponses:
         monkeypatch.setattr(Path, "read_text", read)
 
         class StalledRuntime:
-            async def run_blocking(self, kind, caller, project, scan, *, cancel_event):
+            async def run_blocking(self, kind, caller, project, scan, *, cancel_event, lane):
                 seen["cancel_event"] = cancel_event
 
                 def run():
@@ -998,6 +998,88 @@ class TestRegistryOneNamePerConcept:
         for name in ("search_semantic", "search_symbols", "search_text", "search_references"):
             required = set(tools[name].parameters.get("required", []))
             assert {"query", "path"} <= required, f"{name} requires {sorted(required)}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("width", [1, 4])
+async def test_semantic_search_proceeds_with_literal_capacity_busy(tmp_path, monkeypatch, width):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from lgrep.server import ProjectState, tools_semantic
+    from lgrep.server.runtime import RuntimeSupervisor
+    from lgrep.storage import SearchResult, SearchResults
+
+    source = tmp_path / "sample.py"
+    source.write_text("needle literal\n")
+    supervisor = RuntimeSupervisor(max_workers=width)
+    app = LgrepContext()
+    app.runtime.shutdown()
+    app.runtime = supervisor
+    app.embedder = SimpleNamespace(embed_query_async=AsyncMock(return_value=[0.1] * 1024))
+    db = MagicMock()
+    db.get_latest_indexed_at.return_value = 0
+    db.get_indexed_files.return_value = set()
+    db.get_zero_chunk_files.return_value = set()
+    db.line_repair_done.return_value = True
+    db.search_hybrid.return_value = SearchResults(
+        results=[SearchResult("sample.py", 1, 1, "needle semantic", 0.91, "hybrid")],
+        query_time_ms=1.0,
+    )
+    indexer = SimpleNamespace(
+        project_path=tmp_path, discovery=SimpleNamespace(find_files=lambda: iter([source]))
+    )
+    state = ProjectState(db=db, indexer=indexer)
+    monkeypatch.setattr(tools_semantic, "_search_project_path", AsyncMock(return_value=str(tmp_path)))
+    monkeypatch.setattr(tools_semantic, "_ensure_search_project_state", AsyncMock(return_value=state))
+    monkeypatch.setattr(tools_semantic, "_schedule_background_reindex", AsyncMock())
+    ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=app))
+    monkeypatch.setattr(mcp, "get_context", lambda: ctx)
+
+    loop = asyncio.get_running_loop()
+    all_started = asyncio.Event()
+    release = threading.Event()
+    lock = threading.Lock()
+    started = 0
+    real_scan = tools_symbols._search_text
+
+    def stalled_scan(*args, **kwargs):
+        nonlocal started
+        with lock:
+            started += 1
+            if started == width:
+                loop.call_soon_threadsafe(all_started.set)
+        release.wait()
+        return real_scan(*args, **kwargs)
+
+    monkeypatch.setattr(tools_symbols, "_search_text", stalled_scan)
+    literal_calls = [
+        asyncio.create_task(mcp.call_tool("search_text", {"query": "needle", "path": str(source)}))
+        for _ in range(width)
+    ]
+    semantic = None
+    literal_results = []
+    try:
+        await asyncio.wait_for(all_started.wait(), 5)
+        active = supervisor.snapshot_active_jobs()
+        assert len(active) == width
+        assert all(job["lane"] == "literal" and job["status"] == "running" for job in active)
+        semantic = asyncio.create_task(
+            mcp.call_tool("search_semantic", {"query": "needle", "path": str(tmp_path)})
+        )
+        result = _structured_result(await asyncio.wait_for(semantic, 5))
+        assert result["is_stale"] is True
+        assert result["results"][0]["file_path"] == "sample.py"
+        assert result["results"][0]["snippet"] == "needle semantic"
+    finally:
+        release.set()
+        literal_results = await asyncio.gather(*literal_calls, return_exceptions=True)
+        if semantic is not None:
+            await asyncio.gather(semantic, return_exceptions=True)
+        supervisor.shutdown()
+    for literal_result in literal_results:
+        data = _structured_result(literal_result)
+        assert data["results"]
+        assert "needle literal" in data["results"][0]["line"]
 
 
 class TestSearchSemanticCompactDefault:

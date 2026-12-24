@@ -33,7 +33,7 @@ from lgrep.server.responses import (
     ToolError,
     error_response,
 )
-from lgrep.server.runtime import SYMBOL_LANE
+from lgrep.server.runtime import LITERAL_LANE, SYMBOL_LANE
 from lgrep.server.tools_maintenance import _destructive_grant_present
 from lgrep.symbol_worker import SymbolWorkerLost
 from lgrep.tools._meta import make_meta
@@ -672,6 +672,7 @@ async def search_text(
             str(Path(path).resolve()),
             scan,
             cancel_event=cancel_event,
+            lane=LITERAL_LANE,
         )
     else:
         work = asyncio.to_thread(scan)

@@ -52,6 +52,7 @@ DEFAULT_HISTORY_LIMIT = 100
 DEFAULT_EXPLICIT_BUDGET_S = 150.0
 
 QUERY_LANE = "query"
+LITERAL_LANE = "literal"
 BUILD_LANE = "build"
 SYMBOL_LANE = "symbol"
 
@@ -133,7 +134,8 @@ class RuntimeSupervisor:
     The query lane (``lgrep-worker`` threads, sized by
     ``LGREP_WORKER_MAX_THREADS``) serves tool-call work, and the build lane
     (``lgrep-build`` threads, sized by ``LGREP_BUILD_MAX_THREADS``) serves
-    build/maintenance kinds so they cannot occupy query threads. Symbol
+    build/maintenance kinds so they cannot occupy query threads. Literal scans
+    have a separate lane sized by the query worker limit. Symbol
     calls have their own bounded lane (``lgrep-symbol`` threads), so they
     neither wait behind semantic builds nor occupy query workers.
 
@@ -172,6 +174,10 @@ class RuntimeSupervisor:
         self._executor = ThreadPoolExecutor(
             max_workers=max_workers,
             thread_name_prefix="lgrep-worker",
+        )
+        self._literal_executor = ThreadPoolExecutor(
+            max_workers=max_workers,
+            thread_name_prefix="lgrep-literal",
         )
         self._build_executor = ThreadPoolExecutor(
             max_workers=max_build_workers,
@@ -356,14 +362,16 @@ class RuntimeSupervisor:
                 calls ``cancel_event.set()`` BEFORE propagating the
                 ``CancelledError``, so the blocking thread can observe
                 the signal at the next safe point and unwind.
-            lane: Executor lane: "query" (default), "build" for semantic
-                builds/maintenance, or "symbol" for symbol acquisition.
-                Neither long-running lane can occupy query threads.
+            lane: Executor lane: "query" (default), "literal" for text scans,
+                "build" for semantic builds/maintenance, or "symbol" for
+                symbol acquisition.
             **kwargs: Keyword args forwarded to ``fn`` (not including
                 ``cancel_event`` or ``lane``).
         """
         if lane == QUERY_LANE:
             executor = self._executor
+        elif lane == LITERAL_LANE:
+            executor = self._literal_executor
         elif lane == BUILD_LANE:
             executor = self._build_executor
         elif lane == SYMBOL_LANE:
@@ -446,6 +454,7 @@ class RuntimeSupervisor:
                     if job.id in self._active and job.status not in TERMINAL_STATUSES:
                         job.status = JobStatus.CANCEL_REQUESTED
         self._executor.shutdown(wait=False, cancel_futures=cancel_futures)
+        self._literal_executor.shutdown(wait=False, cancel_futures=cancel_futures)
         self._build_executor.shutdown(wait=False, cancel_futures=cancel_futures)
         self._symbol_executor.shutdown(wait=False, cancel_futures=cancel_futures)
         self._explicit_executor.shutdown(wait=False, cancel_futures=cancel_futures)
