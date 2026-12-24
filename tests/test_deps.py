@@ -1,5 +1,12 @@
 """Tests for packaged dependencies and version metadata."""
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _restore_tool_registry():
+    """Dependency checks must run even when the server cannot import its SDK."""
+
 
 def test_tree_sitter_language_pack_importable():
     """tree-sitter-language-pack must be importable after adding to deps."""
@@ -62,7 +69,7 @@ def test_mcp_dependency_excludes_unmigrated_major():
     """Registry requirements must exclude MCP 2.x until the server is migrated."""
     requirement = _declared_requirement("mcp")
     if requirement.url is not None:
-        return
+        pytest.skip("A direct MCP reference is checked against its installed Git provenance")
 
     incompatible = [
         version
@@ -82,7 +89,7 @@ def test_mcp_dependency_still_admits_supported_release():
 
     requirement = _declared_requirement("mcp")
     if requirement.url is not None:
-        return
+        pytest.skip("A direct MCP reference has no registry version range to check")
 
     installed_version = version("mcp")
     assert requirement.specifier.contains(installed_version, prereleases=True), (
@@ -96,27 +103,62 @@ def test_mcp_installed_version_and_direct_reference():
     import re
     from importlib.metadata import distribution
 
-    from mcp.server.fastmcp import FastMCP
     from packaging.version import Version
 
     requirement = _declared_requirement("mcp")
     installed = distribution("mcp")
-    assert Version(installed.version).major == 1
+    assert Version(installed.version).major == 1, (
+        f"MCP requirement {requirement!s} resolved to unsupported installed version "
+        f"{installed.version}; FastMCP requires MCP v1."
+    )
+    from mcp.server.fastmcp import FastMCP
+
     assert FastMCP is not None
     if requirement.url is None:
         return
 
     upstream = "https://github.com/modelcontextprotocol/python-sdk.git"
     prefix = f"git+{upstream}@"
-    assert requirement.url.startswith(prefix)
+    assert requirement.url.startswith(prefix), (
+        f"MCP requirement {requirement!s} is not official Git"
+    )
     commit = requirement.url[len(prefix) :]
-    assert re.fullmatch(r"[0-9a-f]{40}", commit)
+    assert re.fullmatch(r"[0-9a-f]{40}", commit), (
+        f"MCP requirement {requirement!s} must pin a full Git commit"
+    )
     direct_url = installed.read_text("direct_url.json")
-    assert direct_url is not None
+    assert direct_url is not None, f"Installed MCP lacks Git provenance for {requirement!s}"
     provenance = json.loads(direct_url)
-    assert provenance["url"] == upstream
-    assert provenance["vcs_info"]["vcs"] == "git"
-    assert provenance["vcs_info"]["commit_id"] == commit
+    assert provenance.get("url") == upstream, f"Unexpected MCP source: {provenance!r}"
+    vcs_info = provenance.get("vcs_info", {})
+    assert vcs_info.get("vcs") == "git", f"Unexpected MCP VCS: {provenance!r}"
+    assert vcs_info.get("commit_id") == commit, (
+        f"Installed MCP provenance {provenance!r} does not match {requirement!s}"
+    )
+
+
+def test_mcp_incompatible_installed_major_reports_requirement(monkeypatch):
+    """Report the requirement and installed major before importing the v1 API."""
+    import builtins
+    import importlib.metadata
+    from types import SimpleNamespace
+
+    original_import = builtins.__import__
+
+    def import_without_fastmcp(name, *args, **kwargs):
+        if name == "mcp.server.fastmcp":
+            raise ModuleNotFoundError("mcp.server.fastmcp")
+        return original_import(name, *args, **kwargs)
+
+    requirement = _declared_requirement("mcp")
+    monkeypatch.setattr(
+        importlib.metadata, "distribution", lambda name: SimpleNamespace(version="2.0.0")
+    )
+    monkeypatch.setattr(builtins, "__import__", import_without_fastmcp)
+    with pytest.raises(AssertionError) as excinfo:
+        test_mcp_installed_version_and_direct_reference()
+    assert str(requirement) in str(excinfo.value)
+    assert "2.0.0" in str(excinfo.value)
 
 
 def test_tree_sitter_language_pack_python_parser():
