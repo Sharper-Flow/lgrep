@@ -403,3 +403,5 @@ async def test_shutdown_shuts_down_both_executors():
         supervisor._literal_executor.submit(lambda: 1)
     with pytest.raises(RuntimeError):
         supervisor._build_executor.submit(lambda: 1)
+    with pytest.raises(RuntimeError):
+        supervisor._cold_executor.submit(lambda: 1)

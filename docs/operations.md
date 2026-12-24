@@ -419,10 +419,11 @@ that no longer matches.
 **Known gap:** an automatic build or refresh parses at most 500 new or changed
 files, and no lookup response says that files were left out.
 
-- **First build:** when a checkout has more than 500 source files, the first
-  index is partial. Symbols in the remaining files look as if they do not
-  exist. Later searches do not add those files until a source file changes or
-  an indexed file is deleted. Only `search_symbols` starts that refresh.
+- **First build:** when more than 500 source files need parsing, the first
+  index is partial. Files that match the sibling index used as a seed need no
+  parsing. Symbols in the files left out look as if they do not exist. Later
+  searches do not add those files until a source file changes or an indexed
+  file is deleted. Only `search_symbols` starts that refresh.
 - **Large change:** when more than 500 files change at once, the refresh leaves
   the rest with their old symbols. A search can return a deleted symbol and
   miss its replacement until another source file changes and the next refresh
