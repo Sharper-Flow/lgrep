@@ -1,5 +1,12 @@
 """Tests for packaged dependencies and version metadata."""
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _restore_tool_registry():
+    """Dependency checks must run even when the server cannot import its SDK."""
+
 
 def test_tree_sitter_language_pack_importable():
     """tree-sitter-language-pack must be importable after adding to deps."""
@@ -59,18 +66,11 @@ def _declared_requirement(name: str):
 
 
 def test_mcp_dependency_excludes_unmigrated_major():
-    """The mcp requirement must exclude 2.x until the server is migrated.
-
-    mcp 2.0.0 removed ``mcp.server.fastmcp``, which ``lgrep.server`` imports, so an
-    unbounded requirement lets a fresh install resolve a release that cannot start
-    the server at all. Upstream recommends an explicit ``<2`` bound until migration.
-    """
+    """Registry requirements must exclude MCP 2.x until the server is migrated."""
     requirement = _declared_requirement("mcp")
+    if requirement.url is not None:
+        pytest.skip("A direct MCP reference is checked against its installed Git provenance")
 
-    # Assert the property (does this requirement admit an unmigrated release?) rather
-    # than the spelling of the bound. Forms such as 'mcp~=1.28' and 'mcp==1.29.0'
-    # carry no '<' operator yet correctly exclude 2.x, so asserting on operators
-    # would reject valid declarations.
     incompatible = [
         version
         for version in ("2.0.0", "2.0.0rc1", "2.1.0", "2.99.0", "3.0.0", "10.0.0")
@@ -79,19 +79,86 @@ def test_mcp_dependency_excludes_unmigrated_major():
     assert not incompatible, (
         f"pyproject.toml dependency {str(requirement)!r} admits unmigrated "
         f"mcp release(s) {incompatible}. lgrep.server imports mcp.server.fastmcp, "
-        f"which mcp 2.x removed. Keep an upper bound (for example 'mcp>=1.28,<2') "
-        f"until the MCPServer migration lands."
+        "which mcp 2.x removed."
     )
 
 
 def test_mcp_dependency_still_admits_supported_release():
-    """The bound must not be so tight that the proven-good release is excluded."""
-    requirement = _declared_requirement("mcp")
+    """A registry requirement must admit the installed, tested SDK version."""
+    from importlib.metadata import version
 
-    assert requirement.specifier.contains("1.28.1", prereleases=True), (
-        f"pyproject.toml dependency {str(requirement)!r} excludes mcp 1.28.1, "
-        f"the release the server is verified against."
+    requirement = _declared_requirement("mcp")
+    if requirement.url is not None:
+        pytest.skip("A direct MCP reference has no registry version range to check")
+
+    installed_version = version("mcp")
+    assert requirement.specifier.contains(installed_version, prereleases=True), (
+        f"pyproject.toml dependency {str(requirement)!r} excludes installed mcp {installed_version}."
     )
+
+
+def test_mcp_installed_version_and_direct_reference():
+    """The installed v1 SDK provides FastMCP and matches any declared Git pin."""
+    import json
+    import re
+    from importlib.metadata import distribution
+
+    from packaging.version import Version
+
+    requirement = _declared_requirement("mcp")
+    installed = distribution("mcp")
+    assert Version(installed.version).major == 1, (
+        f"MCP requirement {requirement!s} resolved to unsupported installed version "
+        f"{installed.version}; FastMCP requires MCP v1."
+    )
+    from mcp.server.fastmcp import FastMCP
+
+    assert FastMCP is not None
+    if requirement.url is None:
+        return
+
+    upstream = "https://github.com/modelcontextprotocol/python-sdk.git"
+    prefix = f"git+{upstream}@"
+    assert requirement.url.startswith(prefix), (
+        f"MCP requirement {requirement!s} is not official Git"
+    )
+    commit = requirement.url[len(prefix) :]
+    assert re.fullmatch(r"[0-9a-f]{40}", commit), (
+        f"MCP requirement {requirement!s} must pin a full Git commit"
+    )
+    direct_url = installed.read_text("direct_url.json")
+    assert direct_url is not None, f"Installed MCP lacks Git provenance for {requirement!s}"
+    provenance = json.loads(direct_url)
+    assert provenance.get("url") == upstream, f"Unexpected MCP source: {provenance!r}"
+    vcs_info = provenance.get("vcs_info", {})
+    assert vcs_info.get("vcs") == "git", f"Unexpected MCP VCS: {provenance!r}"
+    assert vcs_info.get("commit_id") == commit, (
+        f"Installed MCP provenance {provenance!r} does not match {requirement!s}"
+    )
+
+
+def test_mcp_incompatible_installed_major_reports_requirement(monkeypatch):
+    """Report the requirement and installed major before importing the v1 API."""
+    import builtins
+    import importlib.metadata
+    from types import SimpleNamespace
+
+    original_import = builtins.__import__
+
+    def import_without_fastmcp(name, *args, **kwargs):
+        if name == "mcp.server.fastmcp":
+            raise ModuleNotFoundError("mcp.server.fastmcp")
+        return original_import(name, *args, **kwargs)
+
+    requirement = _declared_requirement("mcp")
+    monkeypatch.setattr(
+        importlib.metadata, "distribution", lambda name: SimpleNamespace(version="2.0.0")
+    )
+    monkeypatch.setattr(builtins, "__import__", import_without_fastmcp)
+    with pytest.raises(AssertionError) as excinfo:
+        test_mcp_installed_version_and_direct_reference()
+    assert str(requirement) in str(excinfo.value)
+    assert "2.0.0" in str(excinfo.value)
 
 
 def test_tree_sitter_language_pack_python_parser():

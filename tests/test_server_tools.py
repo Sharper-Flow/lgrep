@@ -384,29 +384,15 @@ class TestSymbolToolResponses:
         assert "error" in data
 
     @pytest.mark.asyncio
-    async def test_search_references_cancellation_keeps_schema_shape(self):
+    async def test_search_references_cancellation_propagates(self):
         import lgrep.server as server_mod
 
         @server_mod.time_tool
         async def search_references(query="greet", usage_filter="production_first"):
             raise asyncio.CancelledError
 
-        result = await search_references(query="greet", usage_filter="tests_only")
-
-        assert result["query"] == "greet"
-        assert result["usage_filter"] == "tests_only"
-        assert result["total_matches"] == 0
-        assert result["production_matches"] == 0
-        assert result["test_matches"] == 0
-        assert result["returned_production"] == 0
-        assert result["returned_tests"] == 0
-        assert result["stale_file_count"] == 0
-        assert result["results"] == []
-        assert result["candidate_names"] == []
-        assert result["disclaimer"] == ""
-        assert result["_meta"]["tool"] == "search_references"
-        assert result["_meta"]["timing_ms"] > 0
-        assert result["error"] == "Operation was cancelled."
+        with pytest.raises(asyncio.CancelledError):
+            await search_references(query="greet", usage_filter="tests_only")
 
     @pytest.mark.asyncio
     async def test_search_references_timeout_keeps_schema_shape(self, monkeypatch):
