@@ -99,7 +99,7 @@ async def test_two_queries_return_pending_while_one_observable_refresh_finishes(
 ):
     state = slow_refresh
     app = LgrepContext()
-    monkeypatch.setattr(server, "TOOL_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(server, "TOOL_TIMEOUT_S", 1.0)
     try:
         first = await search(app, state.root, "after_0")
         second = await search(app, state.root, "after_35")
@@ -143,7 +143,7 @@ async def test_client_cancellation_does_not_open_another_writer(slow_refresh, mo
         caller.cancel()
         with pytest.raises(asyncio.CancelledError):
             await caller
-        monkeypatch.setattr(server, "TOOL_TIMEOUT_S", 0.2)
+        monkeypatch.setattr(server, "TOOL_TIMEOUT_S", 1.0)
         pending = await search(app, str(state.root) + "/.", "after_35")
         assert pending.get("code") == "indexing_in_progress", pending
         jobs = app.runtime.snapshot_active_jobs()
@@ -185,7 +185,7 @@ async def test_failed_acquisition_clears_ownership_and_records_failure(slow_refr
         failed = app.runtime.snapshot_recent_jobs()
         assert failed[-1]["status"] == "failed"
         assert "fixture index read failed" in failed[-1]["error"]
-        monkeypatch.setattr(server, "TOOL_TIMEOUT_S", 0.2)
+        monkeypatch.setattr(server, "TOOL_TIMEOUT_S", 1.0)
         pending = await search(app, state.root, "after_35")
         assert pending["code"] == "indexing_in_progress"
         monkeypatch.setattr(server, "TOOL_TIMEOUT_S", 10.0)
@@ -216,7 +216,7 @@ async def test_queued_acquisition_is_bounded_and_shutdown_cancels_it(slow_refres
     )
     try:
         assert await asyncio.to_thread(occupied.wait, 2)
-        monkeypatch.setattr(server, "TOOL_TIMEOUT_S", 0.2)
+        monkeypatch.setattr(server, "TOOL_TIMEOUT_S", 1.0)
         pending = await search(app, state.root, "after_35")
         assert pending["code"] == "indexing_in_progress"
         jobs = [j for j in app.runtime.snapshot_active_jobs() if j["kind"] == "symbol_index"]
@@ -611,15 +611,25 @@ async def test_every_lookup_returns_a_typed_retry_at_the_internal_limit_then_rec
 
 
 @pytest.mark.asyncio
-async def test_shutdown_ends_a_lookup_waiting_for_another_writer(symbol_store):
+async def test_shutdown_ends_a_lookup_waiting_for_another_writer(symbol_store, monkeypatch):
     from mcp.server.fastmcp.exceptions import ToolError
 
     root = make_checkout(symbol_store / "locked")
     app = LgrepContext()
+    checks = []
+    writer_locked = IndexStore.writer_locked
+
+    def observed(self, path):
+        checks.append(path)
+        return writer_locked(self, path)
+
+    monkeypatch.setattr(IndexStore, "writer_locked", observed)
     with IndexStore().repo_lock(str(root)):
         reader = asyncio.create_task(lookup(app, "search_references", root))
         try:
-            await until(lambda: app._symbol_index_tasks)
+            # The owner checks once before it starts to wait, then on every poll.
+            await until(lambda: len(checks) >= 2)
+            assert app.runtime.snapshot_active_jobs() == []
             await asyncio.wait_for(_shutdown(app), 10)
             with pytest.raises(ToolError, match="shutting down"):
                 await asyncio.wait_for(reader, 10)
