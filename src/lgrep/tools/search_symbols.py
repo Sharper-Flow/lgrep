@@ -23,12 +23,11 @@ def load_symbol_index(
     repo_path: str,
     storage_dir: Path | str | None = None,
     *,
-    deadline: float | None = None,
     cancel_event: threading.Event | None = None,
 ) -> tuple[CodeIndex | None, bool]:
     """Acquire a checked snapshot, bootstrapping an unindexed local checkout.
 
-    ``deadline`` bounds a first build only; ``cancel_event`` stops any build.
+    ``cancel_event`` stops a build or refresh.
     """
     index, refreshed = load_fresh_index(
         repo_path, storage_dir=storage_dir, cancel_event=cancel_event
@@ -38,7 +37,7 @@ def load_symbol_index(
         from lgrep.tools._index_bootstrap import ensure_symbol_index
 
         bootstrapped = ensure_symbol_index(
-            repo_path, storage_dir=storage_dir, deadline=deadline, cancel_event=cancel_event
+            repo_path, storage_dir=storage_dir, cancel_event=cancel_event
         )
         index = IndexStore(storage_dir=storage_dir).load(repo_path)
     return index, refreshed or bootstrapped

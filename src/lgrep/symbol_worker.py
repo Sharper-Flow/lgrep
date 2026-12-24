@@ -32,7 +32,6 @@ import pickle
 import signal
 import sys
 import threading
-import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
@@ -52,14 +51,10 @@ log = structlog.get_logger(__name__)
 # Seconds a stopping worker gets to finish running calls before it is killed.
 SHUTDOWN_GRACE_S = 3.0
 
-# Worker threads. The daemon's symbol lane (8 threads), cold lane (2), explicit
-# lane (1), and build-lane prune calls bound in-flight calls below this, so a
-# request never waits for a worker thread.
+# Worker threads. The daemon's symbol lane (8 threads), cold lane (2) and
+# explicit lane (1) bound in-flight calls to 11, below this, so a request never
+# waits for a worker thread.
 WORKER_THREADS = 16
-
-# Cooperative budget for one automatic first build, matching the explicit job
-# default. A build that reaches it publishes a truncated index.
-COLD_BUILD_BUDGET_S = 150.0
 
 # Plain operations: name -> (module, function). Modules load on first use.
 _QUERIES = {
@@ -126,11 +121,7 @@ class SymbolOperations:
 
         try:
             with refuse_lock_waits():
-                snapshot = search_symbols.load_symbol_index(
-                    repo_key,
-                    deadline=time.monotonic() + COLD_BUILD_BUDGET_S,
-                    cancel_event=self._stop,
-                )
+                snapshot = search_symbols.load_symbol_index(repo_key, cancel_event=self._stop)
         except RepoLockBusy:
             return None
         return self._keep(snapshot)

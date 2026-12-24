@@ -45,6 +45,14 @@ call_id_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "lgrep_call_id", default=None
 )
 
+# A ``time.monotonic()`` value by which a thread must take the next job. A job
+# still queued then is cancelled and raises ``JobNotStarted``; a running one is
+# awaited without a limit of its own. Read by ``run_blocking`` in the calling
+# coroutine's context, like ``call_id_var``.
+start_deadline_var: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "lgrep_start_deadline", default=None
+)
+
 DEFAULT_WORKER_MAX_THREADS = 4
 DEFAULT_BUILD_MAX_THREADS = 1
 DEFAULT_SYMBOL_MAX_THREADS = 8
@@ -84,6 +92,10 @@ TERMINAL_STATUSES = frozenset(
         JobStatus.FAILED_AFTER_ABANDON,
     }
 )
+
+
+class JobNotStarted(Exception):
+    """A job was still queued at its start deadline, so it was cancelled unrun."""
 
 
 @dataclass
@@ -415,8 +427,17 @@ class RuntimeSupervisor:
             lambda done_future: self._complete_from_future(job.id, done_future)
         )
 
+        start_deadline = start_deadline_var.get()
         try:
-            return await asyncio.wrap_future(future)
+            waiter = asyncio.wrap_future(future)
+            if start_deadline is not None:
+                done, _ = await asyncio.wait(
+                    (waiter,), timeout=max(0.0, start_deadline - time.monotonic())
+                )
+                # cancel() succeeds only while no thread has taken the job.
+                if not done and future.cancel():
+                    raise JobNotStarted(kind)
+            return await waiter
         except asyncio.CancelledError:
             # Propagate cancellation to the blocking work BEFORE we mark
             # the job abandoned, so the work has a chance to exit cleanly

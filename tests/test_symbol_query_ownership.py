@@ -638,3 +638,110 @@ async def test_shutdown_ends_a_lookup_waiting_for_another_writer(symbol_store, m
             reader.cancel()
             await asyncio.gather(reader, return_exceptions=True)
             await _shutdown(app)
+
+
+class RecordedCalls(InProcessSymbolWorker):
+    """Record each operation a worker thread ran, and hold source reads on request."""
+
+    def __init__(self):
+        super().__init__()
+        self.ops = []
+        self.hold = False
+        self.reading = threading.Event()
+        self.unblock = threading.Event()
+
+    def call(self, op, *args, **kwargs):
+        self.ops.append(op)
+        if self.hold and op == "get_symbols":
+            self.hold = False
+            self.reading.set()
+            assert self.unblock.wait(30), "test did not release its source read"
+        return super().call(op, *args, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_lookups_queued_at_the_internal_limit_return_a_typed_retry(symbol_store, monkeypatch):
+    root = make_checkout(symbol_store / "missing")
+    worker = RecordedCalls()
+    app = LgrepContext(runtime=RuntimeSupervisor(max_symbol_workers=1, symbol_worker=worker))
+    tools = ("search_references", "get_symbols")
+    occupied, release = threading.Event(), threading.Event()
+
+    def hold_ready_lane():
+        occupied.set()
+        assert release.wait(30)
+
+    def on_ready_lane(fn):
+        return app.runtime.run_blocking("fixture", "fixture", None, fn, lane="symbol")
+
+    holder = asyncio.create_task(on_ready_lane(hold_ready_lane))
+    try:
+        assert await asyncio.to_thread(occupied.wait, 10)
+        monkeypatch.setattr(server, "TOOL_TIMEOUT_S", 1.0)
+        pending = await asyncio.gather(*(lookup(app, tool, root) for tool in tools))
+        for tool, result in zip(tools, pending, strict=True):
+            assert result.get("code") == "indexing_in_progress", (tool, result)
+            assert result["retryable"] is True
+        ended = {job["kind"]: job["status"] for job in app.runtime.snapshot_recent_jobs()}
+        assert ended == dict.fromkeys(tools, "cancelled")
+        release.set()
+        # One ready thread runs in order, so this returns after anything still queued.
+        await on_ready_lane(lambda: None)
+        assert worker.ops == []
+        monkeypatch.setattr(server, "TOOL_TIMEOUT_S", 10.0)
+        for tool in tools:
+            assert_target(tool, await lookup(app, tool, root))
+    finally:
+        release.set()
+        await holder
+        await _shutdown(app)
+
+
+@pytest.mark.asyncio
+async def test_a_running_source_read_keeps_the_full_tool_timeout(symbol_store, monkeypatch):
+    root = make_checkout(symbol_store / "present")
+    index_folder(str(root))
+    worker = RecordedCalls()
+    app = LgrepContext(runtime=RuntimeSupervisor(max_symbol_workers=1, symbol_worker=worker))
+    monkeypatch.setattr(server, "TOOL_TIMEOUT_S", 3.0)
+    worker.hold = True
+    running = asyncio.create_task(lookup(app, "get_symbols", root))
+    try:
+        assert await asyncio.to_thread(worker.reading.wait, 10)
+        # Queued behind it with a later limit: its retry shows the first limit passed.
+        queued = await lookup(app, "search_references", root)
+        assert queued.get("code") == "indexing_in_progress", queued
+        assert not running.done()
+        worker.unblock.set()
+        assert_target("get_symbols", await running)
+    finally:
+        worker.unblock.set()
+        await asyncio.gather(running, return_exceptions=True)
+        await _shutdown(app)
+
+
+@pytest.mark.asyncio
+async def test_prune_reaches_the_worker_on_the_symbol_lane(symbol_store, monkeypatch):
+    monkeypatch.setenv("LGREP_SYMBOLS_DIR", str(symbol_store / "symbols"))
+    worker = RecordedCalls()
+    app = LgrepContext(runtime=RuntimeSupervisor(max_build_workers=1, symbol_worker=worker))
+    occupied, release = threading.Event(), threading.Event()
+
+    def hold_build_lane():
+        occupied.set()
+        assert release.wait(30)
+
+    build = asyncio.create_task(
+        app.runtime.run_blocking("fixture", "fixture", None, hold_build_lane, lane="build")
+    )
+    try:
+        assert await asyncio.to_thread(occupied.wait, 10)
+        result = await mcp._tool_manager.call_tool("prune_symbols", {}, context=context(app))
+        assert result["dry_run"] is True, result
+        assert worker.ops == ["prune_symbols"]
+        (job,) = app.runtime.snapshot_recent_jobs()
+        assert (job["kind"], job["lane"]) == ("prune_symbols", "symbol")
+    finally:
+        release.set()
+        await build
+        await _shutdown(app)

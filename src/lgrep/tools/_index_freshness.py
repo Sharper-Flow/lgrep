@@ -123,7 +123,6 @@ def load_fresh_index(
 
     from lgrep.tools.index_folder import _index_folder_with_snapshot
 
-    # No deadline: a stopped refresh would publish unvisited old rows as fresh.
     result, refreshed_index = _index_folder_with_snapshot(
         repo_path, storage_dir=storage_dir, cancel_event=cancel_event
     )

@@ -34,7 +34,14 @@ from lgrep.server.responses import (
     ToolError,
     error_response,
 )
-from lgrep.server.runtime import COLD_LANE, LITERAL_LANE, SYMBOL_LANE, call_id_var
+from lgrep.server.runtime import (
+    COLD_LANE,
+    LITERAL_LANE,
+    SYMBOL_LANE,
+    JobNotStarted,
+    call_id_var,
+    start_deadline_var,
+)
 from lgrep.server.tools_maintenance import _destructive_grant_present
 from lgrep.storage.index_store import IndexStore
 from lgrep.symbol_worker import SymbolWorkerLost
@@ -112,7 +119,14 @@ async def _indexed_lookup(app_ctx: LgrepContext, caller, project, deadline, /, *
     lookup = partial(
         _in_worker, app_ctx, caller, caller, project, caller, *args, bootstrap=False, **kwargs
     )
-    result = await lookup()
+    # Only queueing is bounded: a running read keeps the whole tool timeout.
+    bound = start_deadline_var.set(deadline)
+    try:
+        result = await lookup()
+    except JobNotStarted:
+        raise _IndexPending(project) from None
+    finally:
+        start_deadline_var.reset(bound)
     repo_key = result.get("index_missing")
     if repo_key is None:
         return result
@@ -123,7 +137,7 @@ async def _indexed_lookup(app_ctx: LgrepContext, caller, project, deadline, /, *
 
 
 class _IndexPending(Exception):
-    """A lookup reached its internal limit before its checkout's index was ready."""
+    """A lookup reached its internal limit still queued or without a ready index."""
 
 
 def _index_deadline(t0: float) -> float:

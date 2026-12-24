@@ -26,6 +26,7 @@ from lgrep.server.responses import (
     PruneSymbolsResult,  # noqa: TC001
     WorktreeInvalidationResult,  # noqa: TC001
 )
+from lgrep.server.runtime import SYMBOL_LANE
 from lgrep.tools._meta import make_meta
 from lgrep.tools.invalidate_worktree import (
     invalidate_worktree_cache as _invalidate_worktree_cache,
@@ -198,7 +199,9 @@ async def prune_symbols(
         prune,
         dry_run=effective_dry_run,
         active_set=active_set,
-        lane="build",
+        # Every worker call stays on a lane whose width the worker's pool covers;
+        # the build lane's width is configurable.
+        lane=SYMBOL_LANE,
     )
     result.setdefault("refused_reason", refused_reason)
     result["_meta"] = make_meta(t0, "prune_symbols")

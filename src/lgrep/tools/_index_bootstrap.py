@@ -130,7 +130,6 @@ def ensure_symbol_index(
     repo_path: str,
     storage_dir: Path | str | None = None,
     *,
-    deadline: float | None = None,
     cancel_event: threading.Event | None = None,
 ) -> bool:
     """Build an index for an unindexed local git checkout on first use.
@@ -143,9 +142,6 @@ def ensure_symbol_index(
     checkout. A rejected path returns False and the caller keeps the "not
     indexed" error; an exception during the build propagates and publishes
     nothing. Non-git folders and ``github:`` keys are out of scope.
-
-    At ``deadline`` (``time.monotonic()``) the build publishes the rows it
-    verified in this checkout as a truncated index.
     """
     if repo_path.startswith("github:"):
         return False
@@ -190,7 +186,6 @@ def ensure_symbol_index(
             incremental=seeded,
             _lock_held=True,
             _seed_index=seed,
-            deadline=deadline,
             cancel_event=cancel_event,
         )
         if "error" in result:
