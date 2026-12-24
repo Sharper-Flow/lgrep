@@ -45,14 +45,6 @@ call_id_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "lgrep_call_id", default=None
 )
 
-# A ``time.monotonic()`` value by which a thread must take the next job. A job
-# still queued then is cancelled and raises ``JobNotStarted``; a running one is
-# awaited without a limit of its own. Read by ``run_blocking`` in the calling
-# coroutine's context, like ``call_id_var``.
-start_deadline_var: contextvars.ContextVar[float | None] = contextvars.ContextVar(
-    "lgrep_start_deadline", default=None
-)
-
 DEFAULT_WORKER_MAX_THREADS = 4
 DEFAULT_BUILD_MAX_THREADS = 1
 DEFAULT_SYMBOL_MAX_THREADS = 8
@@ -369,6 +361,7 @@ class RuntimeSupervisor:
         *args: Any,
         cancel_event: threading.Event | None = None,
         lane: str = QUERY_LANE,
+        start_deadline: float | None = None,
         **kwargs: Any,
     ) -> T:
         """Run a synchronous function under bounded, observable supervision.
@@ -387,8 +380,12 @@ class RuntimeSupervisor:
             lane: Executor lane: "query" (default), "literal" for text scans,
                 "build" for semantic builds/maintenance, "symbol" for symbol
                 lookups, or "cold" for symbol builds and refreshes.
+            start_deadline: Optional ``time.monotonic()`` value by which a
+                thread must take the job. A job still queued then is cancelled
+                and raises ``JobNotStarted``; a running one is awaited without
+                a limit of its own.
             **kwargs: Keyword args forwarded to ``fn`` (not including
-                ``cancel_event`` or ``lane``).
+                ``cancel_event``, ``lane``, or ``start_deadline``).
         """
         if lane == QUERY_LANE:
             executor = self._executor
@@ -427,9 +424,8 @@ class RuntimeSupervisor:
             lambda done_future: self._complete_from_future(job.id, done_future)
         )
 
-        start_deadline = start_deadline_var.get()
+        waiter = asyncio.wrap_future(future)
         try:
-            waiter = asyncio.wrap_future(future)
             if start_deadline is not None:
                 done, _ = await asyncio.wait(
                     (waiter,), timeout=max(0.0, start_deadline - time.monotonic())
@@ -447,6 +443,9 @@ class RuntimeSupervisor:
             # bounded executor pool fills with abandoned threads.
             if cancel_event is not None:
                 cancel_event.set()
+            # asyncio.wait leaves its future pending when the caller is cancelled;
+            # an abandoned job's later failure would then go unretrieved.
+            waiter.cancel()
             self._mark_cancelled_or_abandoned(job.id)
             raise
 

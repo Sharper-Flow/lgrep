@@ -34,6 +34,7 @@ def _runtime_ctx():
 
         async def run_blocking(self, kind, caller, project, fn, *args, lane="query", **kwargs):
             kwargs.pop("cancel_event", None)
+            kwargs.pop("start_deadline", None)
             return fn(*args, **kwargs)
 
         def snapshot_active_jobs(self):

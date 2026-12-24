@@ -437,7 +437,15 @@ class TestSymbolToolResponses:
             symbol_worker = InProcessSymbolWorker()
 
             async def run_blocking(
-                self, kind, caller, project, fn_to_run, *args, lane="query", **kwargs
+                self,
+                kind,
+                caller,
+                project,
+                fn_to_run,
+                *args,
+                lane="query",
+                start_deadline=None,
+                **kwargs,
             ):
                 calls.append({"kind": kind, "caller": caller, "project": project, "lane": lane})
                 return fn_to_run(*args, **kwargs)

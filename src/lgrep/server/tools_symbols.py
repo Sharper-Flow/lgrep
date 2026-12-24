@@ -40,7 +40,6 @@ from lgrep.server.runtime import (
     SYMBOL_LANE,
     JobNotStarted,
     call_id_var,
-    start_deadline_var,
 )
 from lgrep.server.tools_maintenance import _destructive_grant_present
 from lgrep.storage.index_store import IndexStore
@@ -90,15 +89,23 @@ def _daemon(ctx: Context | None) -> LgrepContext | None:
         return None
 
 
-async def _in_worker(app_ctx: LgrepContext, job_kind, caller, project, op, /, *args, **kwargs):
+async def _in_worker(
+    app_ctx: LgrepContext, job_kind, caller, project, op, /, *args, start_deadline=None, **kwargs
+):
     """Run one symbol operation in the worker, supervised on the symbol lane.
 
     Positional-only, so a tool argument such as ``kind`` reaches the operation.
+    ``start_deadline`` bounds only the wait for a thread.
     """
     worker = app_ctx.runtime.symbol_worker
     # Bind the operation first: run_blocking owns the names kind, caller, and project.
     return await app_ctx.runtime.run_blocking(
-        job_kind, caller, project, partial(worker.call, op, *args, **kwargs), lane=SYMBOL_LANE
+        job_kind,
+        caller,
+        project,
+        partial(worker.call, op, *args, **kwargs),
+        lane=SYMBOL_LANE,
+        start_deadline=start_deadline,
     )
 
 
@@ -120,13 +127,10 @@ async def _indexed_lookup(app_ctx: LgrepContext, caller, project, deadline, /, *
         _in_worker, app_ctx, caller, caller, project, caller, *args, bootstrap=False, **kwargs
     )
     # Only queueing is bounded: a running read keeps the whole tool timeout.
-    bound = start_deadline_var.set(deadline)
     try:
-        result = await lookup()
+        result = await lookup(start_deadline=deadline)
     except JobNotStarted:
         raise _IndexPending(project) from None
-    finally:
-        start_deadline_var.reset(bound)
     repo_key = result.get("index_missing")
     if repo_key is None:
         return result
@@ -157,9 +161,9 @@ def _still_indexing(tool: str, repo_key: str, t0: float) -> ToolError:
     )
     return ToolError(
         error=(
-            "Symbol index check or refresh is still running. "
-            "See lgrep_diagnostics for its symbol_index job; "
-            "query again after it finishes."
+            "The symbol lookup is still waiting for its index or for a free worker. "
+            "See lgrep_diagnostics for active symbol jobs; "
+            "query again after they finish."
         ),
         code="indexing_in_progress",
         retryable=True,
