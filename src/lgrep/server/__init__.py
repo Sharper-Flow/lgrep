@@ -103,22 +103,6 @@ def time_tool(func):
             except asyncio.CancelledError:
                 duration = round((time.monotonic() - start) * 1000, 2)
                 log.warning(f"{tool_name}_cancelled", **fields, duration_ms=duration)
-                if tool_name == "search_references":
-                    return {
-                        "query": kwargs.get("query", ""),
-                        "usage_filter": kwargs.get("usage_filter", "production_first"),
-                        "total_matches": 0,
-                        "production_matches": 0,
-                        "test_matches": 0,
-                        "returned_production": 0,
-                        "returned_tests": 0,
-                        "stale_file_count": 0,
-                        "results": [],
-                        "candidate_names": [],
-                        "disclaimer": "",
-                        "_meta": make_meta(start, tool_name),
-                        "error": "Operation was cancelled.",
-                    }
                 raise
             except Exception as e:
                 duration = round((time.monotonic() - start) * 1000, 2)

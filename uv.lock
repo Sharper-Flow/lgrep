@@ -1292,7 +1292,7 @@ requires-dist = [
     { name = "chonkie", extras = ["code"], specifier = ">=1.5.0,<2.0.0" },
     { name = "hatch-vcs", marker = "extra == 'dev'", specifier = ">=0.4.0" },
     { name = "lancedb", specifier = ">=0.39.0" },
-    { name = "mcp", specifier = ">=1.28,<2" },
+    { name = "mcp", git = "https://github.com/modelcontextprotocol/python-sdk.git?rev=c71ca43626b9ec20b464cd78bd1ba68fbf6e7b89" },
     { name = "openai", marker = "extra == 'openai'", specifier = ">=1.0.0" },
     { name = "packaging", marker = "extra == 'dev'", specifier = ">=24.0" },
     { name = "pathspec", specifier = ">=0.12.0" },
@@ -1330,8 +1330,8 @@ wheels = [
 
 [[package]]
 name = "mcp"
-version = "1.30.0"
-source = { registry = "https://pypi.org/simple" }
+version = "1.30.1.dev3+c71ca43"
+source = { git = "https://github.com/modelcontextprotocol/python-sdk.git?rev=c71ca43626b9ec20b464cd78bd1ba68fbf6e7b89#c71ca43626b9ec20b464cd78bd1ba68fbf6e7b89" }
 dependencies = [
     { name = "anyio" },
     { name = "httpx" },
@@ -1347,10 +1347,6 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "typing-inspection" },
     { name = "uvicorn", marker = "sys_platform != 'emscripten'" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/ba/93/0142dc84a666daf8ad51a34268f34c12fd6fda4f3810c4be2504eecc8212/mcp-1.30.0.tar.gz", hash = "sha256:445414625fce5c295faa505bb11bacece661ab6f4028d57c935db57820b7a3e4", size = 680511, upload-time = "2026-09-07T14:34:15.845Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/f5/f4/e58bc33317c92a0203664daaf00bf6f41166cc0149e5d6870a03f7cd004a/mcp-1.30.0-py3-none-any.whl", hash = "sha256:666edb5009503e1047c9d60346a756f94b261f05cc2625f23d41c728ffc484d0", size = 234581, upload-time = "2026-09-07T14:34:14.266Z" },
 ]
 
 [[package]]
