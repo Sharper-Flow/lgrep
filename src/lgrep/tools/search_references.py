@@ -82,6 +82,8 @@ def search_references(
     limit: int = 20,
     usage_filter: str = "production_first",
     kind: str | None = None,
+    *,
+    bootstrap: bool = True,
 ) -> dict:
     """Search for candidate references/uses of a symbol name in an indexed repo.
 
@@ -95,6 +97,9 @@ def search_references(
         usage_filter: One of "production_first", "include_tests", "tests_only".
         kind: Optional occurrence kind filter ("call", "attribute", "import",
             "reference").
+        bootstrap: Build an unindexed checkout's index first. When False,
+            nothing is built and the error dict names the checkout under
+            ``index_missing``, for the daemon's index owner.
 
     Returns:
         Dict with query, usage_filter, repo_path (the root searched),
@@ -125,17 +130,21 @@ def search_references(
 
     store = IndexStore(storage_dir=storage_dir)
     repo_key = normalize_repo_key(repo_path)
+    index = store.load(repo_key)
     # First use of an unindexed local git checkout builds that checkout's
     # own index instead of refusing.
-    if store.load(repo_key) is None:
+    if index is None and bootstrap:
         from lgrep.tools._index_bootstrap import ensure_symbol_index
 
         ensure_symbol_index(repo_path, storage_dir=storage_dir)
-    index = store.load(repo_key)
+        index = store.load(repo_key)
     if index is None:
-        return error_response(
+        missing = error_response(
             f"Repository not indexed: {repo_path}. Run lgrep_index_symbols_folder first.",
         )
+        if not bootstrap:
+            missing["index_missing"] = repo_path
+        return missing
 
     # Stale/invalid index: occurrence data is required for this tool.
     if not index.occurrences:

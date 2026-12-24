@@ -334,7 +334,7 @@ class TestSymbolToolResponses:
         monkeypatch.setattr(Path, "read_text", read)
 
         class StalledRuntime:
-            async def run_blocking(self, kind, caller, project, scan, *, cancel_event):
+            async def run_blocking(self, kind, caller, project, scan, *, cancel_event, lane):
                 seen["cancel_event"] = cancel_event
 
                 def run():
@@ -421,7 +421,15 @@ class TestSymbolToolResponses:
         assert result["error"].startswith("Operation timed out after")
 
     @pytest.mark.asyncio
-    async def test_search_references_uses_runtime_supervisor_when_context_available(self, tmp_path):
+    async def test_search_references_uses_runtime_supervisor_when_context_available(
+        self, tmp_path, monkeypatch
+    ):
+        from lgrep.storage import index_store
+        from lgrep.tools.index_folder import index_folder
+
+        monkeypatch.setattr(index_store, "DEFAULT_SYMBOLS_DIR", tmp_path / "symbols")
+        (tmp_path / "hello.py").write_text("def greet(): pass\n\ndef main(): greet()\n")
+        index_folder(str(tmp_path))
         fn = self._get_tool_fn("search_references")
         calls = []
 
@@ -429,7 +437,15 @@ class TestSymbolToolResponses:
             symbol_worker = InProcessSymbolWorker()
 
             async def run_blocking(
-                self, kind, caller, project, fn_to_run, *args, lane="query", **kwargs
+                self,
+                kind,
+                caller,
+                project,
+                fn_to_run,
+                *args,
+                lane="query",
+                start_deadline=None,
+                **kwargs,
             ):
                 calls.append({"kind": kind, "caller": caller, "project": project, "lane": lane})
                 return fn_to_run(*args, **kwargs)
@@ -440,7 +456,7 @@ class TestSymbolToolResponses:
 
         result = await fn(query="greet", path=str(tmp_path), ctx=ctx)
 
-        assert "error" in result  # repo not indexed is fine for this contract test
+        assert "error" not in result, result
         assert calls == [
             {
                 "kind": "search_references",
@@ -998,6 +1014,92 @@ class TestRegistryOneNamePerConcept:
         for name in ("search_semantic", "search_symbols", "search_text", "search_references"):
             required = set(tools[name].parameters.get("required", []))
             assert {"query", "path"} <= required, f"{name} requires {sorted(required)}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("width", [1, 4])
+async def test_semantic_search_proceeds_with_literal_capacity_busy(tmp_path, monkeypatch, width):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from lgrep.server import ProjectState, tools_semantic
+    from lgrep.server.runtime import RuntimeSupervisor
+    from lgrep.storage import SearchResult, SearchResults
+
+    source = tmp_path / "sample.py"
+    source.write_text("needle literal\n")
+    supervisor = RuntimeSupervisor(max_workers=width)
+    app = LgrepContext()
+    app.runtime.shutdown()
+    app.runtime = supervisor
+    app.embedder = SimpleNamespace(embed_query_async=AsyncMock(return_value=[0.1] * 1024))
+    db = MagicMock()
+    db.get_latest_indexed_at.return_value = 0
+    db.get_indexed_files.return_value = set()
+    db.get_zero_chunk_files.return_value = set()
+    db.line_repair_done.return_value = True
+    db.search_hybrid.return_value = SearchResults(
+        results=[SearchResult("sample.py", 1, 1, "needle semantic", 0.91, "hybrid")],
+        query_time_ms=1.0,
+    )
+    indexer = SimpleNamespace(
+        project_path=tmp_path, discovery=SimpleNamespace(find_files=lambda: iter([source]))
+    )
+    state = ProjectState(db=db, indexer=indexer)
+    monkeypatch.setattr(
+        tools_semantic, "_search_project_path", AsyncMock(return_value=str(tmp_path))
+    )
+    monkeypatch.setattr(
+        tools_semantic, "_ensure_search_project_state", AsyncMock(return_value=state)
+    )
+    monkeypatch.setattr(tools_semantic, "_schedule_background_reindex", AsyncMock())
+    ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=app))
+    monkeypatch.setattr(mcp, "get_context", lambda: ctx)
+
+    loop = asyncio.get_running_loop()
+    all_started = asyncio.Event()
+    release = threading.Event()
+    lock = threading.Lock()
+    started = 0
+    real_scan = tools_symbols._search_text
+
+    def stalled_scan(*args, **kwargs):
+        nonlocal started
+        with lock:
+            started += 1
+            if started == width:
+                loop.call_soon_threadsafe(all_started.set)
+        release.wait()
+        return real_scan(*args, **kwargs)
+
+    monkeypatch.setattr(tools_symbols, "_search_text", stalled_scan)
+    literal_calls = [
+        asyncio.create_task(mcp.call_tool("search_text", {"query": "needle", "path": str(source)}))
+        for _ in range(width)
+    ]
+    semantic = None
+    literal_results = []
+    try:
+        await asyncio.wait_for(all_started.wait(), 5)
+        active = supervisor.snapshot_active_jobs()
+        assert len(active) == width
+        assert all(job["lane"] == "literal" and job["status"] == "running" for job in active)
+        semantic = asyncio.create_task(
+            mcp.call_tool("search_semantic", {"query": "needle", "path": str(tmp_path)})
+        )
+        result = _structured_result(await asyncio.wait_for(semantic, 5))
+        assert result["is_stale"] is True
+        assert result["results"][0]["file_path"] == "sample.py"
+        assert result["results"][0]["snippet"] == "needle semantic"
+    finally:
+        release.set()
+        literal_results = await asyncio.gather(*literal_calls, return_exceptions=True)
+        if semantic is not None:
+            await asyncio.gather(semantic, return_exceptions=True)
+        supervisor.shutdown()
+    for literal_result in literal_results:
+        data = _structured_result(literal_result)
+        assert data["results"]
+        assert "needle literal" in data["results"][0]["line"]
 
 
 class TestSearchSemanticCompactDefault:

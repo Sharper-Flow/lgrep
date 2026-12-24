@@ -9,11 +9,14 @@ their own index on the first query instead (``ensure_symbol_index``):
   results always come from this checkout's files.
 - When the queried path is itself a checkout root and another checkout
   root sharing the same git common directory (a linked worktree of the
-  same repository) already has an index, the newest such root index is
-  copied as a seed and an incremental refresh re-parses only files whose
-  content hash differs. Seeds are root-to-root only: index file sets are
-  relative to the indexed path, so a subdirectory index shares no scope
-  with a root checkout.
+  same repository) already has an index, the newest such root index seeds
+  an in-memory incremental refresh that re-parses only files whose content
+  hash differs. Nothing is stored under this checkout's key until the
+  refresh publishes an index naming this checkout. Seeds are root-to-root
+  only: index file sets are relative to the indexed path, so a subdirectory
+  index shares no scope with a root checkout.
+- The checkout's writer lock covers the recheck, seed, build and
+  publication, so concurrent first queries share one build.
 - Otherwise the first query runs a full index. A query against a
   subdirectory of a checkout keeps the "not indexed" error contract.
 
@@ -27,10 +30,14 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import structlog
 
-from lgrep.storage.index_store import IndexStore, normalize_repo_key
+from lgrep.storage.index_store import IndexStore, _version_tuple, normalize_repo_key
+
+if TYPE_CHECKING:
+    import threading
 
 log = structlog.get_logger()
 
@@ -85,20 +92,21 @@ def _is_checkout_root(path: Path) -> bool:
     return Path(result.stdout.strip()) == path
 
 
-def _newest_sibling_index(store: IndexStore, common_dir: str) -> str | None:
-    """Return the repo path of the freshest indexed sibling checkout root.
+def _newest_sibling_index(store: IndexStore, common_dir: str, target: str) -> str | None:
+    """Return the repo path of *target*'s freshest indexed sibling checkout root.
 
     Candidates come from the store's sidecars; a candidate must be a live
     local directory whose common dir matches and which is itself a
     checkout root. Index file sets are relative to the indexed path, so a
     subdirectory index shares no file scope with a root checkout and can
-    never seed one. Gone directories cannot produce a common dir (git
-    needs a cwd), so they drop out here and are pruned by the create-time
-    sweep instead.
+    never seed one. *target* is not its own sibling: a stored body that
+    failed to load still lists it. Gone directories cannot produce a common
+    dir (git needs a cwd), so they drop out here and are pruned by the
+    create-time sweep instead.
     """
     newest: tuple[str, float] | None = None
     for candidate in store.list_repos():
-        if candidate.startswith("github:"):
+        if candidate.startswith("github:") or candidate == target:
             continue
         candidate_path = Path(candidate)
         try:
@@ -118,7 +126,12 @@ def _newest_sibling_index(store: IndexStore, common_dir: str) -> str | None:
     return newest[0] if newest else None
 
 
-def ensure_symbol_index(repo_path: str, storage_dir: Path | str | None = None) -> bool:
+def ensure_symbol_index(
+    repo_path: str,
+    storage_dir: Path | str | None = None,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> bool:
     """Build an index for an unindexed local git checkout on first use.
 
     A query against a checkout root seeds from the newest indexed sibling
@@ -126,9 +139,9 @@ def ensure_symbol_index(repo_path: str, storage_dir: Path | str | None = None) -
     it runs a full index. A query against a subdirectory of a checkout
     does not bootstrap: no seed can share its scope, so the "not indexed"
     error contract stands. Returns True when an index now exists for the
-    checkout. Never raises: a failed bootstrap returns False and the
-    caller keeps the "not indexed" error. Non-git folders and ``github:``
-    keys are out of scope.
+    checkout. A rejected path returns False and the caller keeps the "not
+    indexed" error; an exception during the build propagates and publishes
+    nothing. Non-git folders and ``github:`` keys are out of scope.
     """
     if repo_path.startswith("github:"):
         return False
@@ -151,20 +164,37 @@ def ensure_symbol_index(repo_path: str, storage_dir: Path | str | None = None) -
 
     store = IndexStore(storage_dir=storage_dir)
     normalized = normalize_repo_key(str(resolved))
-    seed_repo = _newest_sibling_index(store, common_dir)
-    seeded = store.seed_from(seed_repo, normalized) if seed_repo else False
+    from lgrep.tools.index_folder import (
+        _MIN_VERSION_FOR_OCCURRENCES,
+        _index_folder_with_snapshot,
+    )
 
-    from lgrep.tools.index_folder import index_folder
+    with store.repo_lock(normalized):
+        # A writer may have published while this caller waited for the lock.
+        if store.load(normalized) is not None:
+            return True
+        seed_repo = _newest_sibling_index(store, common_dir, normalized)
+        seed = store.load(seed_repo) if seed_repo else None
+        # Every file of an older-format seed needs a re-parse, so it saves no
+        # work, and rows past the parse budget would lack occurrences.
+        if seed is not None and _version_tuple(seed.version) < _MIN_VERSION_FOR_OCCURRENCES:
+            seed = None
+        seeded = seed is not None
+        result, _ = _index_folder_with_snapshot(
+            str(resolved),
+            storage_dir=storage_dir,
+            incremental=seeded,
+            _lock_held=True,
+            _seed_index=seed,
+            cancel_event=cancel_event,
+        )
+        if "error" in result:
+            log.warning(
+                "index_bootstrap_failed", repo=normalized, seeded=seeded, error=result["error"]
+            )
+            return False
 
-    result = index_folder(str(resolved), storage_dir=storage_dir, incremental=seeded)
-    if "error" in result:
-        log.warning("index_bootstrap_failed", repo=normalized, seeded=seeded, error=result["error"])
-        return False
-
-    # A new index exists, so sweep indexes whose checkout is gone. The
-    # seeded copy left the target body carrying the seed's repo_path only
-    # until the refresh above saved over it; by this point the body names
-    # this checkout, so the sweep cannot misclassify it.
+    # A new index exists, so sweep indexes whose checkout is gone.
     from lgrep.tools.prune_symbols import prune_symbols
 
     prune_report = prune_symbols(

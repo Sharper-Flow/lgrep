@@ -48,12 +48,17 @@ call_id_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 DEFAULT_WORKER_MAX_THREADS = 4
 DEFAULT_BUILD_MAX_THREADS = 1
 DEFAULT_SYMBOL_MAX_THREADS = 8
+# Automatic symbol builds and refreshes. Two, so one large checkout does not
+# hold back every other cold one.
+COLD_SYMBOL_MAX_THREADS = 2
 DEFAULT_HISTORY_LIMIT = 100
 DEFAULT_EXPLICIT_BUDGET_S = 150.0
 
 QUERY_LANE = "query"
+LITERAL_LANE = "literal"
 BUILD_LANE = "build"
 SYMBOL_LANE = "symbol"
+COLD_LANE = "cold"
 
 
 class JobStatus(StrEnum):
@@ -79,6 +84,10 @@ TERMINAL_STATUSES = frozenset(
         JobStatus.FAILED_AFTER_ABANDON,
     }
 )
+
+
+class JobNotStarted(Exception):
+    """A job was still queued at its start deadline, so it was cancelled unrun."""
 
 
 @dataclass
@@ -133,9 +142,12 @@ class RuntimeSupervisor:
     The query lane (``lgrep-worker`` threads, sized by
     ``LGREP_WORKER_MAX_THREADS``) serves tool-call work, and the build lane
     (``lgrep-build`` threads, sized by ``LGREP_BUILD_MAX_THREADS``) serves
-    build/maintenance kinds so they cannot occupy query threads. Symbol
+    build/maintenance kinds so they cannot occupy query threads. Literal scans
+    have a separate lane sized by the query worker limit. Symbol
     calls have their own bounded lane (``lgrep-symbol`` threads), so they
-    neither wait behind semantic builds nor occupy query workers.
+    neither wait behind semantic builds nor occupy query workers. Automatic
+    symbol builds and refreshes run on the cold lane (``lgrep-cold`` threads),
+    so lookups on ready indexes never queue behind them.
 
     ``symbol_worker`` runs symbol operations. The daemon passes a
     ``SymbolWorkerProcess``, so symbol-lane threads only wait on the worker
@@ -167,11 +179,16 @@ class RuntimeSupervisor:
         self.max_workers = max_workers
         self.max_build_workers = max_build_workers
         self.max_symbol_workers = max_symbol_workers
+        self.max_cold_workers = COLD_SYMBOL_MAX_THREADS
         self.history_limit = history_limit
         self.symbol_worker = symbol_worker if symbol_worker is not None else InProcessSymbolWorker()
         self._executor = ThreadPoolExecutor(
             max_workers=max_workers,
             thread_name_prefix="lgrep-worker",
+        )
+        self._literal_executor = ThreadPoolExecutor(
+            max_workers=max_workers,
+            thread_name_prefix="lgrep-literal",
         )
         self._build_executor = ThreadPoolExecutor(
             max_workers=max_build_workers,
@@ -179,6 +196,9 @@ class RuntimeSupervisor:
         )
         self._symbol_executor = ThreadPoolExecutor(
             max_workers=max_symbol_workers, thread_name_prefix="lgrep-symbol"
+        )
+        self._cold_executor = ThreadPoolExecutor(
+            max_workers=self.max_cold_workers, thread_name_prefix="lgrep-cold"
         )
         self._explicit_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="lgrep-explicit"
@@ -341,6 +361,7 @@ class RuntimeSupervisor:
         *args: Any,
         cancel_event: threading.Event | None = None,
         lane: str = QUERY_LANE,
+        start_deadline: float | None = None,
         **kwargs: Any,
     ) -> T:
         """Run a synchronous function under bounded, observable supervision.
@@ -356,18 +377,26 @@ class RuntimeSupervisor:
                 calls ``cancel_event.set()`` BEFORE propagating the
                 ``CancelledError``, so the blocking thread can observe
                 the signal at the next safe point and unwind.
-            lane: Executor lane: "query" (default), "build" for semantic
-                builds/maintenance, or "symbol" for symbol acquisition.
-                Neither long-running lane can occupy query threads.
+            lane: Executor lane: "query" (default), "literal" for text scans,
+                "build" for semantic builds/maintenance, "symbol" for symbol
+                lookups, or "cold" for symbol builds and refreshes.
+            start_deadline: Optional ``time.monotonic()`` value by which a
+                thread must take the job. A job still queued then is cancelled
+                and raises ``JobNotStarted``; a running one is awaited without
+                a limit of its own.
             **kwargs: Keyword args forwarded to ``fn`` (not including
-                ``cancel_event`` or ``lane``).
+                ``cancel_event``, ``lane``, or ``start_deadline``).
         """
         if lane == QUERY_LANE:
             executor = self._executor
+        elif lane == LITERAL_LANE:
+            executor = self._literal_executor
         elif lane == BUILD_LANE:
             executor = self._build_executor
         elif lane == SYMBOL_LANE:
             executor = self._symbol_executor
+        elif lane == COLD_LANE:
+            executor = self._cold_executor
         else:
             raise ValueError(f"unknown lane: {lane!r}")
         job = self._create_job(kind=kind, caller=caller, project=project, lane=lane)
@@ -395,8 +424,16 @@ class RuntimeSupervisor:
             lambda done_future: self._complete_from_future(job.id, done_future)
         )
 
+        waiter = asyncio.wrap_future(future)
         try:
-            return await asyncio.wrap_future(future)
+            if start_deadline is not None:
+                done, _ = await asyncio.wait(
+                    (waiter,), timeout=max(0.0, start_deadline - time.monotonic())
+                )
+                # cancel() succeeds only while no thread has taken the job.
+                if not done and future.cancel():
+                    raise JobNotStarted(kind)
+            return await waiter
         except asyncio.CancelledError:
             # Propagate cancellation to the blocking work BEFORE we mark
             # the job abandoned, so the work has a chance to exit cleanly
@@ -406,6 +443,9 @@ class RuntimeSupervisor:
             # bounded executor pool fills with abandoned threads.
             if cancel_event is not None:
                 cancel_event.set()
+            # asyncio.wait leaves its future pending when the caller is cancelled;
+            # an abandoned job's later failure would then go unretrieved.
+            waiter.cancel()
             self._mark_cancelled_or_abandoned(job.id)
             raise
 
@@ -446,8 +486,10 @@ class RuntimeSupervisor:
                     if job.id in self._active and job.status not in TERMINAL_STATUSES:
                         job.status = JobStatus.CANCEL_REQUESTED
         self._executor.shutdown(wait=False, cancel_futures=cancel_futures)
+        self._literal_executor.shutdown(wait=False, cancel_futures=cancel_futures)
         self._build_executor.shutdown(wait=False, cancel_futures=cancel_futures)
         self._symbol_executor.shutdown(wait=False, cancel_futures=cancel_futures)
+        self._cold_executor.shutdown(wait=False, cancel_futures=cancel_futures)
         self._explicit_executor.shutdown(wait=False, cancel_futures=cancel_futures)
         self._idle_trimmer.close()
         self.symbol_worker.shutdown()

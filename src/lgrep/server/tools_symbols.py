@@ -13,6 +13,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated
 
+import structlog
 from mcp.server.fastmcp import Context  # noqa: TC002
 from mcp.types import ToolAnnotations
 from pydantic import Field
@@ -33,8 +34,15 @@ from lgrep.server.responses import (
     ToolError,
     error_response,
 )
-from lgrep.server.runtime import SYMBOL_LANE
+from lgrep.server.runtime import (
+    COLD_LANE,
+    LITERAL_LANE,
+    SYMBOL_LANE,
+    JobNotStarted,
+    call_id_var,
+)
 from lgrep.server.tools_maintenance import _destructive_grant_present
+from lgrep.storage.index_store import IndexStore
 from lgrep.symbol_worker import SymbolWorkerLost
 from lgrep.tools._meta import make_meta
 from lgrep.tools._paths import resolve_repo
@@ -54,6 +62,17 @@ from lgrep.tools.search_text import search_text as _search_text
 if TYPE_CHECKING:
     from lgrep.server.lifecycle import LgrepContext
 
+log = structlog.get_logger(__name__)
+
+# Share of the tool deadline, from tool entry, spent waiting for an index; the
+# rest is left for the lookup and the response.
+_INDEX_WAIT_SHARE = 0.8
+# How long an owner waits, holding no slot, for another writer of its checkout.
+_WRITER_WAIT_S = 150.0
+_WRITER_POLL_MAX_S = 0.25
+# Lookups that read a present index as it is and wait only for a missing one.
+_INDEXED_LOOKUPS = frozenset({"get_symbols", "search_references"})
+
 
 # ---------------------------------------------------------------------------
 # Symbol work runs in the daemon's symbol worker, never in its interpreter.
@@ -70,24 +89,85 @@ def _daemon(ctx: Context | None) -> LgrepContext | None:
         return None
 
 
-async def _in_worker(app_ctx: LgrepContext, job_kind, caller, project, op, /, *args, **kwargs):
+async def _in_worker(
+    app_ctx: LgrepContext, job_kind, caller, project, op, /, *args, start_deadline=None, **kwargs
+):
     """Run one symbol operation in the worker, supervised on the symbol lane.
 
     Positional-only, so a tool argument such as ``kind`` reaches the operation.
+    ``start_deadline`` bounds only the wait for a thread.
     """
     worker = app_ctx.runtime.symbol_worker
     # Bind the operation first: run_blocking owns the names kind, caller, and project.
     return await app_ctx.runtime.run_blocking(
-        job_kind, caller, project, partial(worker.call, op, *args, **kwargs), lane=SYMBOL_LANE
+        job_kind,
+        caller,
+        project,
+        partial(worker.call, op, *args, **kwargs),
+        lane=SYMBOL_LANE,
+        start_deadline=start_deadline,
     )
 
 
-async def _run_symbol(ctx: Context | None, caller, project, local, /, *args, **kwargs):
+async def _run_symbol(
+    ctx: Context | None, caller, project, local, /, *args, deadline=None, **kwargs
+):
     """Run a symbol tool's helper in the worker, or in-process outside the daemon."""
     app_ctx = _daemon(ctx)
     if app_ctx is None:
         return await asyncio.to_thread(local, *args, **kwargs)
+    if caller in _INDEXED_LOOKUPS:
+        return await _indexed_lookup(app_ctx, caller, project, deadline, *args, **kwargs)
     return await _in_worker(app_ctx, caller, caller, project, caller, *args, **kwargs)
+
+
+async def _indexed_lookup(app_ctx: LgrepContext, caller, project, deadline, /, *args, **kwargs):
+    """Read a present index on ready capacity; join the owner of a missing one."""
+    lookup = partial(
+        _in_worker, app_ctx, caller, caller, project, caller, *args, bootstrap=False, **kwargs
+    )
+    # Only queueing is bounded: a running read keeps the whole tool timeout.
+    try:
+        result = await lookup(start_deadline=deadline)
+    except JobNotStarted:
+        raise _IndexPending(project) from None
+    repo_key = result.get("index_missing")
+    if repo_key is None:
+        return result
+    async with _symbol_index_snapshot(app_ctx, caller, repo_key, deadline) as token:
+        if token is None:
+            raise _IndexPending(repo_key)
+    return await lookup()
+
+
+class _IndexPending(Exception):
+    """A lookup reached its internal limit still queued or without a ready index."""
+
+
+def _index_deadline(t0: float) -> float:
+    from lgrep.server import TOOL_TIMEOUT_S
+
+    return t0 + _INDEX_WAIT_SHARE * TOOL_TIMEOUT_S
+
+
+def _still_indexing(tool: str, repo_key: str, t0: float) -> ToolError:
+    """Return the retryable response, and count it in the local log without the query."""
+    log.info(
+        "symbol_index_retry",
+        tool=tool,
+        call_id=call_id_var.get(),
+        project=redact_credentials(repo_key),
+        waited_ms=round((time.monotonic() - t0) * 1000, 2),
+    )
+    return ToolError(
+        error=(
+            "The symbol lookup is still waiting for its index or for a free worker. "
+            "See lgrep_diagnostics for active symbol jobs; "
+            "query again after they finish."
+        ),
+        code="indexing_in_progress",
+        retryable=True,
+    )
 
 
 def _worker_lost(exc: SymbolWorkerLost) -> ToolError:
@@ -98,7 +178,7 @@ def _release_snapshot(app_ctx: LgrepContext, task: asyncio.Task) -> None:
     """Release a finished acquisition's snapshot once no query reads it."""
     if task in app_ctx._symbol_index_readers or not task.done() or task.cancelled():
         return
-    if task.exception() is None:
+    if task.exception() is None and task.result() is not None:
         app_ctx.runtime.symbol_worker.release(task.result())
 
 
@@ -111,11 +191,53 @@ def _symbol_index_done(app_ctx: LgrepContext, path: str, task: asyncio.Task) -> 
     _release_snapshot(app_ctx, task)
 
 
-@asynccontextmanager
-async def _symbol_index_snapshot(app_ctx: LgrepContext, path: str):
-    """Yield the worker's checked-snapshot token, or None while acquisition runs."""
-    from lgrep.server import TOOL_TIMEOUT_S
+async def _writer_locked(path: str) -> bool:
+    return await asyncio.to_thread(IndexStore().writer_locked, path)
 
+
+async def _writer_released(path: str, give_up: float) -> bool:
+    """Wait, holding no slot, until no writer holds *path*; False at *give_up*."""
+    delay = 0.01
+    while await _writer_locked(path):
+        if time.monotonic() >= give_up:
+            return False
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, _WRITER_POLL_MAX_S)
+    return True
+
+
+async def _own_symbol_index(app_ctx: LgrepContext, caller: str, path: str) -> str | None:
+    """Make one checkout's index ready and return its snapshot token.
+
+    The ready check runs on ready capacity and only a missing or behind index
+    takes a cold slot. While another writer holds the checkout this waits
+    outside both, then checks again, since that writer may have published what
+    is needed. Returns None when the writer outlasts the wait.
+    """
+    worker = app_ctx.runtime.symbol_worker
+    give_up = time.monotonic() + _WRITER_WAIT_S
+    while True:
+        token = await _in_worker(app_ctx, "symbol_index", caller, path, "probe", path)
+        if token is not None:
+            return token
+        if await _writer_locked(path):
+            if not await _writer_released(path, give_up):
+                return None
+            continue
+        token = await app_ctx.runtime.run_blocking(
+            "symbol_index", caller, path, partial(worker.call, "acquire", path), lane=COLD_LANE
+        )
+        if token is not None or time.monotonic() >= give_up:
+            return token
+
+
+@asynccontextmanager
+async def _symbol_index_snapshot(app_ctx: LgrepContext, caller: str, path: str, deadline: float):
+    """Join the checkout's one index owner.
+
+    Yields its checked-snapshot token, or None when the index is not ready by
+    *deadline*. The owner keeps running for later queries.
+    """
     readers = app_ctx._symbol_index_readers
     async with app_ctx._lock:
         if app_ctx._closed:
@@ -123,15 +245,14 @@ async def _symbol_index_snapshot(app_ctx: LgrepContext, path: str):
         task = app_ctx._symbol_index_tasks.get(path)
         if task is None:
             task = asyncio.create_task(
-                _in_worker(app_ctx, "symbol_index", "search_symbols", path, "acquire", path),
-                name=f"symbol_index:{path}",
+                _own_symbol_index(app_ctx, caller, path), name=f"symbol_index:{path}"
             )
             app_ctx._symbol_index_tasks[path] = task
             task.add_done_callback(partial(_symbol_index_done, app_ctx, path))
         readers[task] = readers.get(task, 0) + 1
     try:
         # Waiting/cancelling a query never cancels the registered physical writer.
-        done, _ = await asyncio.wait((task,), timeout=min(5.0, TOOL_TIMEOUT_S / 2))
+        done, _ = await asyncio.wait((task,), timeout=max(0.0, deadline - time.monotonic()))
         if app_ctx._closed:
             raise RuntimeError("lgrep context is shutting down")
         yield task.result() if done else None
@@ -569,21 +690,16 @@ async def search_symbols(
     if app_ctx is None:
         result = await asyncio.to_thread(_search_symbols, query, path, limit=limit, kind=kind)
     else:
+        deadline = _index_deadline(t0)
         repo_key = await asyncio.to_thread(resolve_repo, path)
         if isinstance(repo_key, dict):
             return repo_key
         try:
-            async with _symbol_index_snapshot(app_ctx, repo_key) as token:
+            async with _symbol_index_snapshot(
+                app_ctx, "search_symbols", repo_key, deadline
+            ) as token:
                 if token is None:
-                    return ToolError(
-                        error=(
-                            "Symbol index check or refresh is still running. "
-                            "See lgrep_diagnostics for its symbol_index job; "
-                            "query again after it finishes."
-                        ),
-                        code="indexing_in_progress",
-                        retryable=True,
-                    )
+                    return _still_indexing("search_symbols", repo_key, t0)
                 result = await _in_worker(
                     app_ctx,
                     "search_symbols",
@@ -672,6 +788,7 @@ async def search_text(
             str(Path(path).resolve()),
             scan,
             cancel_event=cancel_event,
+            lane=LITERAL_LANE,
         )
     else:
         work = asyncio.to_thread(scan)
@@ -742,7 +859,17 @@ async def get_symbols(
     """
     t0 = time.monotonic()
     try:
-        result = await _run_symbol(ctx, "get_symbols", path, _get_symbols, symbol_ids, path)
+        result = await _run_symbol(
+            ctx,
+            "get_symbols",
+            path,
+            _get_symbols,
+            symbol_ids,
+            path,
+            deadline=_index_deadline(t0),
+        )
+    except _IndexPending as exc:
+        return _still_indexing("get_symbols", exc.args[0], t0)
     except SymbolWorkerLost as exc:
         return _worker_lost(exc)
     if "error" in result:
@@ -813,14 +940,17 @@ async def search_references(
         result = await _run_symbol(
             ctx,
             "search_references",
-            str(Path(path).resolve()),
+            await asyncio.to_thread(os.path.realpath, path),
             _search_references,
             query,
             path,
             limit=limit,
             usage_filter=usage_filter,
             kind=kind,
+            deadline=_index_deadline(t0),
         )
+    except _IndexPending as exc:
+        return _still_indexing("search_references", exc.args[0], t0)
     except SymbolWorkerLost as exc:
         return _worker_lost(exc)
 

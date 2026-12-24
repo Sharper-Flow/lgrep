@@ -13,21 +13,32 @@ from lgrep.tools._meta import error_response
 from lgrep.tools._paths import resolve_repo
 
 if TYPE_CHECKING:
+    import threading
     from pathlib import Path
 
     from lgrep.storage.index_store import CodeIndex
 
 
 def load_symbol_index(
-    repo_path: str, storage_dir: Path | str | None = None
+    repo_path: str,
+    storage_dir: Path | str | None = None,
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[CodeIndex | None, bool]:
-    """Acquire a checked snapshot, bootstrapping an unindexed local checkout."""
-    index, refreshed = load_fresh_index(repo_path, storage_dir=storage_dir)
+    """Acquire a checked snapshot, bootstrapping an unindexed local checkout.
+
+    ``cancel_event`` stops a build or refresh.
+    """
+    index, refreshed = load_fresh_index(
+        repo_path, storage_dir=storage_dir, cancel_event=cancel_event
+    )
     bootstrapped = False
     if index is None:
         from lgrep.tools._index_bootstrap import ensure_symbol_index
 
-        bootstrapped = ensure_symbol_index(repo_path, storage_dir=storage_dir)
+        bootstrapped = ensure_symbol_index(
+            repo_path, storage_dir=storage_dir, cancel_event=cancel_event
+        )
         index = IndexStore(storage_dir=storage_dir).load(repo_path)
     return index, refreshed or bootstrapped
 

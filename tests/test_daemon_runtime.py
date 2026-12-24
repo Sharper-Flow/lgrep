@@ -23,6 +23,41 @@ def test_symbol_worker_limit_must_be_positive(limit):
 
 
 @pytest.mark.asyncio
+async def test_literal_lane_bounds_and_reports_queued_work():
+    supervisor = RuntimeSupervisor(max_workers=1)
+    started = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def hold():
+        loop.call_soon_threadsafe(started.set)
+        release.wait()
+        return "first"
+
+    first = asyncio.create_task(
+        supervisor.run_blocking("search_text", "test", None, hold, lane="literal")
+    )
+    second = None
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        second = asyncio.create_task(
+            supervisor.run_blocking("search_text", "test", None, lambda: "second", lane="literal")
+        )
+        await asyncio.sleep(0)
+        jobs = supervisor.snapshot_active_jobs()
+        assert [(job["lane"], job["status"]) for job in jobs] == [
+            ("literal", "running"),
+            ("literal", "queued"),
+        ]
+    finally:
+        release.set()
+        await asyncio.gather(first, *([second] if second else []), return_exceptions=True)
+        supervisor.shutdown()
+    assert first.result() == "first"
+    assert second.result() == "second"
+
+
+@pytest.mark.asyncio
 async def test_symbol_lane_owns_a_distinct_executor():
     supervisor = RuntimeSupervisor(max_workers=1, max_build_workers=1, max_symbol_workers=1)
     try:
@@ -365,4 +400,8 @@ async def test_shutdown_shuts_down_both_executors():
     with pytest.raises(RuntimeError):
         supervisor._executor.submit(lambda: 1)
     with pytest.raises(RuntimeError):
+        supervisor._literal_executor.submit(lambda: 1)
+    with pytest.raises(RuntimeError):
         supervisor._build_executor.submit(lambda: 1)
+    with pytest.raises(RuntimeError):
+        supervisor._cold_executor.submit(lambda: 1)

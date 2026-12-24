@@ -94,6 +94,8 @@ def get_symbols(
     symbol_ids: list[str],
     repo_path: str,
     storage_dir: Path | str | None = None,
+    *,
+    bootstrap: bool = True,
 ) -> dict:
     """Get full metadata and source code for multiple symbols in one call.
 
@@ -102,6 +104,9 @@ def get_symbols(
         repo_path: Absolute path to the indexed repository, or to a file
             inside its Git checkout
         storage_dir: Optional override for the symbol index storage directory
+        bootstrap: Build an unindexed checkout's index first. When False,
+            nothing is built and the error dict names the checkout under
+            ``index_missing``, for the daemon's index owner.
 
     Returns:
         Dict with repo_path (the root read) and a symbols list.
@@ -114,17 +119,21 @@ def get_symbols(
     store = IndexStore(storage_dir=storage_dir)
 
     repo_key = normalize_repo_key(repo_path)
+    index = store.load(repo_key)
     # First use of an unindexed local git checkout builds that checkout's
     # own index instead of refusing.
-    if store.load(repo_key) is None:
+    if index is None and bootstrap:
         from lgrep.tools._index_bootstrap import ensure_symbol_index
 
         ensure_symbol_index(repo_path, storage_dir=storage_dir)
-    index = store.load(repo_key)
+        index = store.load(repo_key)
     if index is None:
-        return error_response(
+        missing = error_response(
             f"Repository not indexed: {repo_path}. Run lgrep_index_symbols_folder first.",
         )
+        if not bootstrap:
+            missing["index_missing"] = repo_path
+        return missing
 
     symbols = []
     source_cache: dict = {}

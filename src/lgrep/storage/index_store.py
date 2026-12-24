@@ -24,7 +24,7 @@ import contextlib
 import hashlib
 import json
 import os
-import shutil
+import threading
 import time
 import uuid
 from collections import OrderedDict
@@ -276,6 +276,27 @@ def _meta_from_index_body(repo_path: str, data: dict) -> dict:
 
 _fcntl_unavailable_warned = False
 
+_lock_policy = threading.local()
+
+
+class RepoLockBusy(Exception):
+    """Another writer holds the checkout's lock, and this thread may not wait."""
+
+
+@contextlib.contextmanager
+def refuse_lock_waits():
+    """Make ``repo_lock`` in this thread raise ``RepoLockBusy`` instead of blocking.
+
+    Bounded admission slots use it: a slot held while waiting for another
+    writer would stall unrelated checkouts.
+    """
+    previous = getattr(_lock_policy, "refuse", False)
+    _lock_policy.refuse = True
+    try:
+        yield
+    finally:
+        _lock_policy.refuse = previous
+
 
 class IndexStore:
     """Persistent symbol index storage.
@@ -334,6 +355,28 @@ class IndexStore:
         key = _repo_key(repo_path)
         return self._dir / f"index_{key}.meta.json"
 
+    def _lock_path(self, normalized_repo: str) -> Path:
+        return self._dir / f".index_{_repo_key(normalized_repo)}.lock"
+
+    def writer_locked(self, repo_path: str) -> bool:
+        """Return whether a writer holds this key's lock now, without waiting.
+
+        A shared probe: it never conflicts with another probe, and it creates
+        no lock file for a key no writer ever locked.
+        """
+        try:
+            import fcntl
+        except ImportError:
+            return False
+        try:
+            with open(self._lock_path(normalize_repo_key(repo_path)), "rb") as handle:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+        return False
+
     @contextlib.contextmanager
     def repo_lock(self, repo_path: str):
         """Serialize read-modify-write sequences for one repo key.
@@ -362,6 +405,7 @@ class IndexStore:
           unguarded, matching the degraded-support stance in
           ``_chunk_store``.
         - Per-key granularity: unrelated repos never serialize.
+        - Under ``refuse_lock_waits``, a held lock raises ``RepoLockBusy``.
 
         Deliberately NOT held inside ``save()`` itself: the hazard is the
         caller's stale read, which a lock inside ``save()`` cannot reach,
@@ -369,8 +413,7 @@ class IndexStore:
         """
         global _fcntl_unavailable_warned
         normalized_repo = normalize_repo_key(repo_path)
-        key = _repo_key(normalized_repo)
-        lock_path = self._dir / f".index_{key}.lock"
+        lock_path = self._lock_path(normalized_repo)
 
         fcntl_mod = None
         try:
@@ -391,9 +434,15 @@ class IndexStore:
 
         self._dir.mkdir(parents=True, exist_ok=True)
         lock_fd = None
+        operation = fcntl_mod.LOCK_EX
+        if getattr(_lock_policy, "refuse", False):
+            operation |= fcntl_mod.LOCK_NB
         try:
             lock_fd = open(lock_path, "a+")  # noqa: SIM115 — closed in finally
-            fcntl_mod.flock(lock_fd.fileno(), fcntl_mod.LOCK_EX)
+            fcntl_mod.flock(lock_fd.fileno(), operation)
+        except BlockingIOError:
+            lock_fd.close()
+            raise RepoLockBusy(normalized_repo) from None
         except OSError:
             log.warning("flock_setup_failed", repo=normalized_repo)
             if lock_fd is not None:
@@ -552,6 +601,15 @@ class IndexStore:
             data = json.loads(index_file.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 raise ValueError("Invalid symbol index body")
+            # A body naming another checkout is never this key's index, so
+            # it is never returned or cached under it.
+            body_repo = data.get("repo_path")
+            if (
+                not isinstance(body_repo, str)
+                or not body_repo
+                or normalize_repo_key(body_repo) != normalized_repo
+            ):
+                raise ValueError("Symbol index repository does not match requested key")
             index = CodeIndex(
                 repo_path=data["repo_path"],
                 files=data.get("files", {}),
@@ -635,74 +693,6 @@ class IndexStore:
             log.info("index_deleted", repo=normalized_repo)
         except OSError as e:
             log.warning("index_delete_failed", repo=normalized_repo, error=str(e))
-
-    def seed_from(self, seed_repo_path: str, target_repo_path: str) -> bool:
-        """Copy the seed repo's index bytes onto the target repo's key.
-
-        First-use bootstrap for linked worktrees of one repository: the
-        seed index is copied byte-for-byte (parsing a multi-hundred-MB
-        JSON body on the query path would break the tool time budget),
-        and the caller then runs an incremental refresh that re-parses
-        only files whose content hash differs. Consequence: the copied
-        body keeps the seed's ``repo_path`` until that refresh saves over
-        it, so the sidecar is written immediately with the TARGET path —
-        ``list_repos()`` keys this file correctly in the interim.
-        """
-        seed_normalized = normalize_repo_key(seed_repo_path)
-        target_normalized = normalize_repo_key(target_repo_path)
-        seed_file = self._index_path(seed_normalized)
-        target_file = self._index_path(target_normalized)
-        try:
-            seed_size = seed_file.stat().st_size
-        except OSError as e:
-            log.warning("index_seed_source_unreadable", seed=seed_normalized, error=str(e))
-            return False
-        self._dir.mkdir(parents=True, exist_ok=True)
-        tmp = _unique_temp_path(target_file)
-        try:
-            shutil.copyfile(seed_file, tmp)
-            os.replace(tmp, target_file)
-            self.release_cached_file(target_file)
-        except OSError as e:
-            with contextlib.suppress(OSError):
-                tmp.unlink(missing_ok=True)
-            log.warning(
-                "index_seed_copy_failed",
-                seed=seed_normalized,
-                target=target_normalized,
-                error=str(e),
-            )
-            return False
-        # Advisory counts ride the seed sidecar when readable. They are
-        # informational only; the caller's refresh overwrites them on save.
-        meta = {
-            "repo_path": target_normalized,
-            "version": "2.0",
-            "meta_version": 1,
-            "files": 0,
-            "symbols": 0,
-            "occurrences": 0,
-            "updated_at": time.time(),
-            "seeded_from": seed_normalized,
-            "seed_bytes": seed_size,
-        }
-        try:
-            seed_meta = json.loads(_sidecar_for_index(seed_file).read_text(encoding="utf-8"))
-            if isinstance(seed_meta, dict):
-                for meta_field in ("version", "files", "symbols", "occurrences"):
-                    value = seed_meta.get(meta_field)
-                    if isinstance(value, (str, int)) and not isinstance(value, bool):
-                        meta[meta_field] = value
-        except (OSError, json.JSONDecodeError):
-            pass
-        _write_sidecar(target_file, meta)
-        log.info(
-            "index_seeded",
-            seed=seed_normalized,
-            target=target_normalized,
-            seed_bytes=seed_size,
-        )
-        return True
 
     def detect_changes(
         self,

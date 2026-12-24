@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from lgrep.exceptions import OperationCancelled
+from lgrep.parser.extractor import SymbolExtractor
 from lgrep.server import LgrepContext, tools_symbols
 from lgrep.server.runtime import RuntimeSupervisor
 from lgrep.storage import index_store
@@ -27,6 +28,7 @@ from lgrep.symbol_worker import (
     _portable,
 )
 from lgrep.tools import search_symbols
+from lgrep.tools.index_folder import index_folder
 from tests.test_explicit_symbol_jobs import context
 
 FILES = 300
@@ -195,12 +197,59 @@ def test_shutdown_kills_worker_that_misses_grace_window(repo):
 
 def test_snapshot_tokens_never_repeat_across_workers(monkeypatch):
     """A lost worker's token must not name a replacement worker's snapshot."""
-    monkeypatch.setattr(search_symbols, "load_symbol_index", lambda repo: (repo, False))
+    monkeypatch.setattr(search_symbols, "load_symbol_index", lambda repo, **_: (repo, False))
     lost, replacement = SymbolOperations(threading.Event()), SymbolOperations(threading.Event())
     stale = lost.run("acquire", ("/repo/a",), {})
     assert replacement.run("acquire", ("/repo/b",), {}) != stale
     with pytest.raises(SymbolWorkerLost):
         replacement.run("search_symbols", (stale, "f", "/repo/a"), {})
+
+
+def test_cold_acquisition_never_waits_for_a_writer(tmp_path, monkeypatch):
+    """A writer that takes the lock after admission returns the slot, not a queue."""
+    monkeypatch.setattr(index_store, "DEFAULT_SYMBOLS_DIR", tmp_path / "symbols")
+    root = tmp_path / "checkout"
+    root.mkdir()
+    (root / "m.py").write_text("def f():\n    return 1\n")
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True, capture_output=True)
+    operations = SymbolOperations(threading.Event())
+    with index_store.IndexStore().repo_lock(str(root)):
+        busy = in_thread(operations.run, "acquire", (str(root),), {})
+        assert busy.result(timeout=10) is None
+    token = operations.run("acquire", (str(root),), {})
+    assert operations.run("search_symbols", (token, "f", str(root)), {})["total_matches"] == 1
+
+
+@pytest.mark.parametrize("published", [False, True], ids=["first-build", "refresh"])
+def test_shutdown_stops_an_automatic_build_before_it_publishes(tmp_path, monkeypatch, published):
+    """Automatic work has no time limit, so the stop signal must reach its file loop."""
+    monkeypatch.setattr(index_store, "DEFAULT_SYMBOLS_DIR", tmp_path / "symbols")
+    root = tmp_path / "checkout"
+    root.mkdir()
+    for name in ("a", "b"):
+        (root / f"{name}.py").write_text(f"def {name}():\n    return 1\n")
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True, capture_output=True)
+    stored = index_store.IndexStore()._index_path(str(root))
+    if published:
+        index_folder(str(root))
+        os.utime(stored, ns=(0, 0))
+        for name in ("a", "b"):
+            (root / f"{name}.py").write_text(f"def {name}_edited():\n    return 1\n")
+    before = stored.read_bytes() if published else None
+
+    stop, parsed = threading.Event(), []
+    parse = SymbolExtractor.extract_full
+
+    def stop_during_first_parse(self, file_path, *args, **kwargs):
+        parsed.append(file_path)
+        stop.set()
+        return parse(self, file_path, *args, **kwargs)
+
+    monkeypatch.setattr(SymbolExtractor, "extract_full", stop_during_first_parse)
+    with pytest.raises(OperationCancelled):
+        SymbolOperations(stop).run("acquire", (str(root),), {})
+    assert len(parsed) == 1
+    assert (stored.read_bytes() if stored.exists() else None) == before
 
 
 class NeedsArguments(Exception):

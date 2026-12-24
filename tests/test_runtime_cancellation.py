@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import threading
 import time
 from unittest.mock import MagicMock
@@ -132,6 +133,53 @@ def test_index_all_raises_on_mid_loop_cancel(tmp_project):
 # ---------------------------------------------------------------------------
 # AC2: run_blocking sets cancel_event when its coroutine is cancelled
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_cancelled_caller_with_a_start_deadline_leaves_no_unretrieved_failure():
+    """A running job that fails after its caller left is recorded, not leaked."""
+    supervisor = RuntimeSupervisor(max_workers=1)
+    unhandled = []
+    asyncio.get_running_loop().set_exception_handler(
+        lambda _loop, details: unhandled.append(details["message"])
+    )
+    started, release = threading.Event(), threading.Event()
+    cancel_event = threading.Event()
+
+    def fail_late():
+        started.set()
+        assert release.wait(30)
+        raise ValueError("late failure")
+
+    caller = asyncio.create_task(
+        supervisor.run_blocking(
+            "read",
+            "test",
+            None,
+            fail_late,
+            cancel_event=cancel_event,
+            start_deadline=time.monotonic() + 30,
+        )
+    )
+    try:
+        assert await asyncio.to_thread(started.wait, 10)
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        del caller
+        assert cancel_event.is_set()
+        release.set()
+        async with asyncio.timeout(10):
+            while supervisor.snapshot_active_jobs():
+                await asyncio.sleep(0.001)
+        (job,) = supervisor.snapshot_recent_jobs()
+        assert job["status"] == "failed_after_abandon"
+        await asyncio.sleep(0)
+        gc.collect()
+        assert unhandled == []
+    finally:
+        release.set()
+        supervisor.shutdown()
 
 
 @pytest.mark.asyncio

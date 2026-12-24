@@ -326,23 +326,30 @@ def test_failed_publication_keeps_previous_body_and_storage_metadata(tmp_path):
 
 
 def test_seed_sidecar_counts_and_reference_key_order_survive_disk_decode(tmp_path):
+    from lgrep.parser.extractor import SymbolExtractor
+    from lgrep.tools._index_bootstrap import ensure_symbol_index
+    from tests.test_index_bootstrap import _commit_all, _git
+
     source = tmp_path / "source"
     target = tmp_path / "target"
     source.mkdir()
-    target.mkdir()
     text = "def helper():\n    return helper()\n"
     (source / "module.py").write_text(text)
-    (target / "module.py").write_text(text)
+    _git("init", cwd=source)
+    _commit_all(source, "fixture")
+    _git("worktree", "add", "-b", "target", str(target), cwd=source)
     store = IndexStore(tmp_path / "store")
     index_folder(str(source), storage_dir=store._dir)
     original = store.load(str(source))
     assert original is not None
     assert json.loads(store._index_path(str(source)).read_text())["storage_version"] == 1
-    assert store.seed_from(str(source), str(target))
+    reparse = AssertionError("unexpected parse")
+    with patch.object(SymbolExtractor, "extract_full", side_effect=reparse):
+        assert ensure_symbol_index(str(target), store._dir)
     IndexStore._cache.clear()
     seeded = store.load(str(target))
     assert seeded is not None and seeded.occurrences == original.occurrences
-    index_folder(str(target), storage_dir=store._dir)
+    assert seeded.repo_path == str(target.resolve())
     IndexStore._cache.clear()
     result = search_references("helper", str(target), storage_dir=store._dir)
     assert result["total_matches"] > 0

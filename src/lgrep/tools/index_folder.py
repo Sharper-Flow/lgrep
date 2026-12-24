@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import time
+from contextlib import nullcontext
 from itertools import count, groupby
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -212,8 +213,15 @@ def _index_folder_with_snapshot(
     *,
     deadline: float | None = None,
     cancel_event: threading.Event | None = None,
+    _lock_held: bool = False,
+    _seed_index: CodeIndex | None = None,
 ) -> tuple[dict, CodeIndex | None]:
-    """Return the published snapshot with its counts, without reloading JSON."""
+    """Return the published snapshot with its counts, without reloading JSON.
+
+    ``_lock_held`` means the caller already holds this root's ``repo_lock``,
+    which is not re-entrant. ``_seed_index`` is a sibling checkout's snapshot
+    merged in memory; only rows verified against this root are published.
+    """
 
     def check_stop():
         if cancel_event is not None and cancel_event.is_set():
@@ -239,11 +247,11 @@ def _index_folder_with_snapshot(
     # the merge consume the walk's output, so the snapshot must stay
     # coherent for the entire window. Per-key — unrelated repos never
     # serialize. Remote publication uses github: keys, disjoint from local paths.
-    with store.repo_lock(resolved_root):
+    with nullcontext() if _lock_held else store.repo_lock(resolved_root):
         check_stop()
         checked_at_ns = time.time_ns()
         # Load existing index for incremental comparison
-        existing_index = store.load(resolved_root) if incremental else None
+        existing_index = _seed_index or (store.load(resolved_root) if incremental else None)
         existing_files = existing_index.files if existing_index else {}
 
         # Safe refresh migration: old indexes without occurrence data must be
@@ -305,7 +313,9 @@ def _index_folder_with_snapshot(
             if files_processed >= max_files:
                 walk_truncated = True
                 truncation_reason = "max_files"
-                break
+                if _seed_index is None:
+                    break
+                continue  # keep verifying seed rows against this checkout
 
             files_dict[rel_path] = file_hash
 
@@ -339,6 +349,18 @@ def _index_folder_with_snapshot(
                 merge.add_occurrence(_occurrence_to_dict(occ, is_test_file))
 
             files_processed += 1
+
+        # A truncated walk keeps rows it did not visit. A seed's rows describe
+        # a sibling, so publish only those matching what this walk read.
+        if _seed_index is not None and walk_truncated:
+            unverified = [
+                path
+                for path, file_hash in files_dict.items()
+                if walked_files.get(path) != file_hash
+            ]
+            for path in unverified:
+                del files_dict[path]
+                merge.remove_file(path)
 
         # Detect files that disappeared from disk since the last index and prune
         # them. On a complete walk the set difference against the previous index
